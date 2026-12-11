@@ -17,31 +17,23 @@ conao3/clojure-grafir-ddb/
 ├── build.clj
 ├── leanfran.toml
 ├── lean/                          # Verified Kernel in Lean 4 (package `grafir_ddb`)
-│   ├── lean-toolchain
-│   ├── lakefile.toml
-│   └── GrafirDdb/
-│       └── Access.lean            # Key binding, Scan rejection, projection pruning, 100-key chunking
+│   └── GrafirDdb/Access.lean      # Key binding, Scan rejection, projection pruning, 100-key chunking
 ├── audit/                         # Separate Lake package for leanassay (#assay)
-│   ├── lean-toolchain
-│   ├── lakefile.toml
-│   └── Audit/
-│       └── Access.lean
+│   └── Audit/Access.lean
 ├── src/grafir/ddb/
 │   ├── generated/                 # Committed leanfran output (never edit by hand)
 │   ├── kernel.clj                 # Clojure <-> Lean verified kernel bridge
 │   ├── sigv4.clj                  # Pure JDK AWS Signature Version 4 signer
-│   ├── codec.clj                  # DynamoDB JSON 1.0 AttributeValue codec + :ddb/json-attr
-│   ├── client.clj                 # Pure java.net.http.HttpClient DynamoDB client
-│   ├── plan.clj                   # Offline deterministic planner (GetItem, Query, BatchGetItem)
-│   ├── adapter.clj                # grafir.adapter protocols implementation
-│   ├── lambda.clj                 # API Gateway v1/v2 <-> Ring + provided.al2023 runtime loop
+│   ├── codec.clj                  # AttributeValue codec, :ddb/json-attr, scalar alignment, cursors
+│   ├── client.clj                 # java.net.http.HttpClient DynamoDB JSON 1.0 client
+│   ├── plan.clj                   # Schema validation and offline planner (zero I/O)
+│   ├── adapter.clj                # grafir.adapter protocols and step execution
+│   ├── lambda.clj                 # API Gateway v1/v2 <-> Ring and provided.al2023 runtime loop
 │   └── core.clj                   # Public API facade
-├── test/grafir/ddb/               # Unit and live HTTP DynamoDB integration tests
-├── smoke/                         # GraalVM native-image smoke entrypoint
+├── test/grafir/ddb/               # Unit tests and ^:integration live DynamoDB tests
 └── scripts/
     ├── check-generated.sh
-    ├── run-ddb-tests.sh
-    └── run-native-smoke.sh
+    └── run-ddb-tests.sh           # Starts moto_server unless DYNAMODB_ENDPOINT is set
 ```
 
 ## Verified Kernel (`GrafirDdb.Access`)
@@ -55,18 +47,81 @@ Core DynamoDB safety decisions are implemented and proved in Lean 4, audited wit
 
 `grafir.ddb.kernel` lowers plain Clojure data into these functions and lifts the results: `eval-template` (string literals and `{:value v}` operands, `nil` on failure), `validate-access` (an `{:op ...}` map to an `:allow` or `:reject-*` keyword), `build-projection` (`{:name n :kind k}` entries to a vector of names), and `dedup-keys`, `chunk-keys`, `chunk-batch-keys` (string keys to vectors of chunks).
 
-## Adapter Contract and Execution
+## Schema Metadata
 
-`grafir.ddb.adapter` implements all four `grafir.adapter` protocols:
+`:ddb/*` keys survive Grafir schema compilation only through the adapter's `compile-type` / `compile-field` results (`:adapter-meta`), and Grafir calls `compile-type` only for types that declare `:adapter :ddb`. Type-level keys therefore need `:adapter :ddb` on the type; every field of such a type inherits the adapter.
 
-- `DataSourceAdapter`: compile-time validation of `:ddb/table`, `:ddb/pk`, `:ddb/sk`, `:ddb/args`, `:ddb/row-authz`; plan-time mask inference rejection; offline `plan-step`; HTTP `execute-step`.
-- `PlanningAdapter`: classifies `:ddb` fields into `:root` or `:child` steps and extracts child parent key fields.
-- `FieldValueAdapter`: resolves aliased attributes (`:ddb/attr`), `:ddb/json-attr` payloads, and GraphQL leaf scalar coercion (`String`, `ID`, custom scalars).
-- `OperationAdapter`: passes shared client/request deadline context cleanly across read levels.
+Type keys (`plan/compile-type-meta`):
 
-## AWS Lambda and GraalVM `native-image`
+| Key | Meaning |
+|---|---|
+| `:ddb/table` | Default table of fields returning this type |
+| `:ddb/pk-attr`, `:ddb/sk-attr` | Table key attribute names (default `pk`; `sk` when a sort key is used) |
+| `:ddb/table-key-attrs` | Table key attributes added to GSI cursors (default `[pk sk]`) |
+| `:ddb/json-attr` | `S` attribute holding a JSON object; fields marked `:ddb/json? true` live inside it |
+| `:ddb/attrs` | Unexposed attributes (for `:parent/*` keys, `:requires`, and row authorization) |
+| `:ddb/row-authz` | Row predicate applied to every read of this type |
 
-`grafir.ddb.lambda` provides:
+A field carrying any access key is an access field (`plan/compile-field-meta`):
 
-- `apigw-v2->ring` / `ring->apigw-v2` and `apigw-v1->ring` / `ring->apigw-v1` adapters for `grafir.http/ring-handler`.
-- `run-runtime-loop!` speaking directly to `AWS_LAMBDA_RUNTIME_API` over `java.net.http.HttpClient` for `provided.al2023` (`arm64`) native binaries.
+| Key | Meaning |
+|---|---|
+| `:ddb/pk` | Required key template: a string, number, `:ctx/k`, `:arg/k`, `:parent/k`, or `[:prefix ...]` / `[:concat ...]` over those |
+| `:ddb/sk` | Exact template, or `[:begins-with t]`, `[:between lo hi]`, `[:< t]`, `[:<= t]`, `[:> t]`, `[:>= t]` |
+| `:ddb/op` | `:get-item`, `:query`, or `:batch-get`; inferred when absent; `:scan` is always rejected through `kernel/validate-access` |
+| `:ddb/index`, `:ddb/pk-attr`, `:ddb/sk-attr` | GSI/LSI name and its key attributes (`:ddb/pk-attr` is required with an index) |
+| `:ddb/pk-type`, `:ddb/sk-type` | `:S` (default) or `:N` |
+| `:ddb/args` | `{arg op}`, `{arg {:attr a :op op}}`, or `{arg :key}` |
+| `:ddb/filters` | `{filter-key ops-set}` or `{filter-key {:attr a :ops #{...}}}` for the `:filter` argument |
+| `:ddb/row-authz` | `grafir.auth` predicate compiled into `FilterExpression`; `:record-fn` is rejected |
+| `:ddb/connection?` | Relay connection over `edges { node cursor }` and `pageInfo` |
+| `:ddb/max-pages` | `Query` page budget of a filtered read (default 5) |
+| `:ddb/page-size` | `Limit` of each `Query` page (default the item count wanted) |
+| `:ddb/max-in-values` | Bound of an `:in` filter list (default 100; lists are split into `IN` groups of 100) |
+| `:ddb/scan-forward` | Default sort direction (overridden by the `sortDir` / `scanForward` arguments) |
+| `:ddb/consistent-read?` | Sends `ConsistentRead` |
+
+Operation inference: list or connection fields and to-one fields with an index or a sort key condition are `Query`; a to-one root field over table keys is `GetItem`; a to-one field with a `:parent/*` key is `BatchGetItem`. A child field references exactly one `:parent/*` field, because Grafir batches a child step by one parent key. When that parent field has a `:ddb/attr` alias, the step is keyed by the attribute keyword, which both decoded rows and raw items returned by resolvers carry.
+
+Every GraphQL argument of an access field must be a key template operand, a `:ddb/args` entry, an argument read by `:ddb/row-authz`, or an applicable reserved argument (`filter` with `:ddb/filters`; `after` / `cursor` on connections; `limit` / `first` on lists and connections; `sortDir` / `scanForward` on queries). Non-access, non-resolver fields of a `:ddb` type take no arguments. Anything else fails schema compilation.
+
+## Planning (`grafir.ddb.plan/plan-step`)
+
+`plan-step` is pure and deterministic. For one field selection it:
+
+1. Binds `:ctx/*` and `:arg/*` operands (blank strings count as missing) and evaluates templates with `kernel/eval-template`.
+2. Decides access with `kernel/validate-access`. A missing operand produces a `:ddb/empty` step (`:ddb/empty-reason :missing-key-operand`) that sends nothing.
+3. Partially evaluates row authorization with `grafir.auth/simplify-rule`: `:deny` produces a `:ddb/empty` step (`:row-authz-denied`); a residual predicate compiles into `FilterExpression` (`:self`, `:=`, `:in`, `:is-null`, `:and`, `:or`, `:not`) and is also kept as `:ddb/row-authz` for per-row enforcement (with the field's coerced arguments and the `:ddb/attr` aliases of every field the rule reads).
+4. Builds the projection with `kernel/build-projection`: selected fields (statically denied ones as `:static-deny`), Grafir-injected parent keys and `:requires` (as helpers), key attributes, cursor attributes of connections, and attributes read by row authorization. The JSON attribute is projected only when a `:ddb/json?` field is selected.
+5. Aliases every attribute as `#aN` (key condition attributes first, then first-seen order) and every value as `:vN`. Only placeholders that appear in an expression are emitted, and `ExpressionAttributeValues` is omitted when empty, as DynamoDB requires.
+
+Step kinds: `:ddb/get-item`, `:ddb/query`, `:ddb/batch-get`, `:ddb/child-query`, and `:ddb/empty`. Each step carries `:ddb/request` (the exact JSON-ready request; child steps hold `{:ddb/parent-key slot}` placeholders and `:ddb/key-template`), `:ddb/decode`, `:ddb/limit`, and `:ddb/cardinality`.
+
+`validate-plan-field` rejects, unless the masked field's rule folds statically to `:allow`: filter arguments and filter `:ddb/args` over `:on-deny :mask` fields, sort key conditions driven by arguments over masked sort keys, and connections whose cursor attributes include masked fields (`:masked-column-in-filter` / `:masked-column-in-cursor`, which Grafir reports publicly). Filters and row authorization over `:ddb/json?` fields are rejected, because DynamoDB cannot evaluate them.
+
+Cursors are URL-safe Base64 JSON `ExclusiveStartKey` maps (`codec/encode-cursor`). A malformed cursor, or one whose attributes or partition key differ from the bound key, is a public `BAD_USER_INPUT` error.
+
+## Execution (`grafir.ddb.adapter`)
+
+- `GetItem` and `Query` send `:ddb/request` unchanged. `Query` reads pages until it holds the wanted items (`limit`, plus one for connections), the partition ends, or the page budget is spent (`:ddb/max-pages` with a filter). Connections answer `hasNextPage` from the extra item, or from a `LastEvaluatedKey` left when the budget ran out (then `endCursor` resumes from that key).
+- `BatchGetItem` computes each parent's key from `:ddb/key-template` (fail closed per parent) and calls `client/batch-get-item`, which deduplicates and chunks keys with `kernel/chunk-batch-keys` and retries `UnprocessedKeys` with bounded backoff under the request deadline.
+- Child queries run one `Query` per distinct parent key value.
+- Rows are decoded (`codec/decode-item`), merged with selected JSON payload fields (top-level attributes win), given their `:ddb/attr` aliases, aligned with GraphQL scalars (`codec/align-scalar`), and dropped when the residual row predicate is false (`grafir.auth/eval-record`).
+- `read-field-value` reads by field name and then by `:ddb/attr`, so resolver results (such as a mutation returning the item it wrote) need no decoding step.
+- `wrap-operation` resolves the client once per operation. The client comes from `:ddb/client` in Grafir's `:adapter-ctx`, the adapter's `:client`, or a lazily made environment client (never created by `explain`).
+
+## Transport (`grafir.ddb.client`, `grafir.ddb.sigv4`)
+
+Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optional `x-amz-security-token`, `x-amz-target`) over an HTTP/1.1 `java.net.http.HttpClient`. The remaining request budget (`:timeout-ms` from Grafir) is the `HttpRequest` timeout of every attempt. HTTP 5xx, throttling, and network errors are retried with exponential backoff while the budget lasts. Failures throw `ex-info "Database query failed"` with `{:grafir/error :ddb-error :grafir/error-kind :database :operation :status :error-type}` and the original error as cause; they are never public, so clients see `Internal server error` and `:on-error` sees the cause.
+
+## AWS Lambda (`grafir.ddb.lambda`)
+
+- `apigw-v2->ring` / `ring->apigw-v2` and `apigw-v1->ring` / `ring->apigw-v1` convert events (base64 bodies, cookies, multi-value headers and query parameters) and expose authorizer claims as `:apigw/claims`.
+- `ring-lambda-handler` builds a `grafir.http/ring-handler` per invocation with `:timeout-ms` bounded by `Lambda-Runtime-Deadline-Ms` minus `:deadline-margin-ms`, because `grafir.http/ring-handler` 0.2.0 takes its timeout only from its options.
+- `run-runtime-loop!` polls `/2018-06-01/runtime/invocation/next` and posts to `.../response`, `.../error`, or `/runtime/init/error`.
+
+## Known Limits
+
+- Grafir 0.2.0 passes `compile-field` no other type, so a field's `:ddb/table` may come from its target type only at plan time, where a missing table is a schema error.
+- `FieldValueAdapter/read-field-value` receives no type definition, so a resolver returning a raw item with an undecoded JSON attribute must decode it with `grafir.ddb.core/decode-item` and `{:json-attr ...}`.
+- A JSON payload attribute cannot be partially projected; `:on-deny :mask` is rejected on `:ddb/json?` fields.

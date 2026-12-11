@@ -42,31 +42,44 @@
   (grafir/compile-schema
     {:adapters {:ddb (grafir-ddb/adapter)}
      :auth-mode :strict
-     :types {:Note {:ddb/table "app-main"
-                    :fields {:id    {:type [:non-null :ID]}
+     :types {:Note {:adapter :ddb
+                    :ddb/table "app-main"
+                    :fields {:id    {:type [:non-null :ID] :ddb/attr :note_id}
                              :title {:type [:non-null :String]}
                              :notes {:type :String
                                      :auth [:role :admin]
                                      :on-deny :mask}}}
              :Query {:fields {:notes {:type [:list :Note]
                                       :auth [:authenticated]
-                                      :args {:limit {:type :Int :default 20 :max 50}}
+                                      :max 50
+                                      :args {:limit {:type :Int :default 20}}
                                       :adapter :ddb
-                                      :ddb/table "app-main"
                                       :ddb/op :query
                                       :ddb/pk [:prefix "U#" :ctx/sub]
                                       :ddb/sk [:begins-with "NOTE#"]}}}}}))
 
-(grafir/explain compiled
-  "query ListNotes($limit: Int = 20) { notes(limit: $limit) { id title notes } }"
-  {:variables {:limit 20}
-   :ctx {:sub "u-42" :roles #{:member}}})
+(-> (grafir/explain compiled
+      "query ListNotes($limit: Int = 20) { notes(limit: $limit) { id title notes } }"
+      {:variables {:limit 20}
+       :ctx {:sub "u-42" :roles #{:member}}})
+    :plan/steps
+    first
+    :ddb/request)
+;; => {"TableName" "app-main"
+;;     "KeyConditionExpression" "#a0 = :v0 AND begins_with(#a1, :v1)"
+;;     "ProjectionExpression" "#a2, #a3, #a0, #a1"
+;;     "ExpressionAttributeNames" {"#a0" "pk" "#a1" "sk" "#a2" "note_id" "#a3" "title"}
+;;     "ExpressionAttributeValues" {":v0" {"S" "U#u-42"} ":v1" {"S" "NOTE#"}}
+;;     "Limit" 20
+;;     "ScanIndexForward" true}
 ```
 
-Returns an immutable Plan IR EDN map without AWS credentials or network access:
-- Partition key bound to `"U#u-42"`, sort key condition `begins_with(#sk, :sk0)` with `"NOTE#"`.
-- Statically denied `:notes` omitted from `ProjectionExpression`.
-- Any missing `:ctx/sub` fails closed before emitting a DynamoDB request.
+`grafir/explain` returns an immutable Plan IR EDN map without AWS credentials or network access:
+- The partition key is bound to `"U#u-42"` and the sort key condition is `begins_with(#a1, :v1)` with `"NOTE#"`; every attribute name goes through `ExpressionAttributeNames`, so reserved words never collide.
+- The statically denied masked field `notes` is omitted from `ProjectionExpression`.
+- A ctx without `:sub` (for example `{:user-id "u-42"}`) plans a `:ddb/empty` step: no request is sent, and no partial key such as `"U#"` is ever built.
+
+To execute, give the adapter a client (`(grafir-ddb/adapter {:client (grafir-ddb/make-client)})`, configured from `DYNAMODB_ENDPOINT`, `AWS_REGION`, and `AWS_*` credentials) and call `grafir/execute`.
 
 ## Installation (`deps.edn`)
 
@@ -77,7 +90,22 @@ Returns an immutable Plan IR EDN map without AWS credentials or network access:
 
 ## AWS Lambda and GraalVM `native-image`
 
-`grafir.ddb.lambda` bridges API Gateway HTTP API (v2) and REST API (v1) events to `grafir.http/ring-handler` and includes a zero-dependency `provided.al2023` Custom Runtime loop (`run-runtime-loop!`) using `java.net.http.HttpClient`. All namespaces compile with zero reflection warnings and run cleanly under GraalVM `native-image`.
+`grafir.ddb.lambda` bridges API Gateway HTTP API (v2) and REST API (v1) events to `grafir.http/ring-handler` and includes a zero-dependency `provided.al2023` Custom Runtime loop (`run-runtime-loop!`) using `java.net.http.HttpClient`. All namespaces compile with zero reflection warnings.
+
+```clojure
+(require '[grafir.ddb.lambda :as lambda])
+
+(defn -main
+  [& _]
+  (lambda/run-runtime-loop!
+    {:init (fn []
+             (lambda/ring-lambda-handler
+               {:schema compiled          ; adapter built with (grafir-ddb/adapter {:client (grafir-ddb/make-client)})
+                :api-version :auto        ; :v2 (HTTP API), :v1 (REST API), or :auto
+                :timeout-ms 10000}))}))   ; also bounded by Lambda-Runtime-Deadline-Ms
+```
+
+The default `:context-fn` turns authorizer claims (`requestContext.authorizer.jwt.claims` for v2, `requestContext.authorizer.claims` for v1) into `{:sub <sub> :claims claims}`.
 
 ## Verification
 

@@ -1,0 +1,145 @@
+(ns grafir.ddb.client-test
+  "Client retry, UnprocessedKeys, deadline, and error masking behavior against
+  a scripted local DynamoDB endpoint (`com.sun.net.httpserver.HttpServer`)."
+  (:require
+    [clojure.data.json :as json]
+    [clojure.string :as str]
+    [clojure.test :refer [deftest is testing]]
+    [grafir.ddb.client :as client])
+  (:import
+    (com.sun.net.httpserver
+      HttpExchange
+      HttpHandler
+      HttpServer)
+    (java.net
+      InetSocketAddress)
+    (java.nio.charset
+      StandardCharsets)))
+
+
+(defn- with-server
+  "Run `f` with a client whose endpoint answers every request with
+  `(respond request-map n)` (`n` counts from 0), returning `[result requests]`."
+  [respond f]
+  (let [requests (atom [])
+        server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]
+    (.createContext server "/"
+                    (reify HttpHandler
+                      (handle
+                        [_ ex]
+                        (let [^HttpExchange ex ex
+                              req {:target (.getFirst (.getRequestHeaders ex) "X-Amz-Target")
+                                   :host (.getFirst (.getRequestHeaders ex) "Host")
+                                   :authorization (.getFirst (.getRequestHeaders ex) "Authorization")
+                                   :body (json/read-str (slurp (.getRequestBody ex)))}
+                              n (count (swap! requests conj req))
+                              [status body] (respond req (dec n))
+                              bs (.getBytes ^String (json/write-str body) StandardCharsets/UTF_8)]
+                          (.sendResponseHeaders ex (int status) (alength bs))
+                          (with-open [out (.getResponseBody ex)]
+                            (.write out bs))))))
+    (.start server)
+    (try
+      (let [c (client/make-client {:endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))
+                                   :region "us-east-1"
+                                   :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                   :base-backoff-ms 1
+                                   :timeout-ms 5000})]
+        [(try (f c) (catch Exception e e)) (mapv #(assoc % :client-host (:host c)) @requests)])
+      (finally
+        (.stop server 0)))))
+
+
+(deftest signed-requests
+  (let [[res reqs] (with-server (fn [_ _] [200 {"Item" {"pk" {"S" "a"}}}])
+                     #(client/get-item % {"TableName" "t" "Key" {"pk" {"S" "a"}}}))]
+    (is (= {"Item" {"pk" {"S" "a"}}} res))
+    (is (= "DynamoDB_20120810.GetItem" (:target (first reqs))))
+    (is (= (:client-host (first reqs)) (:host (first reqs))) "the signed host is the Host the JDK sends")
+    (is (str/starts-with? (:authorization (first reqs)) "AWS4-HMAC-SHA256 Credential=AKID/"))
+    (is (str/includes? (:authorization (first reqs)) "SignedHeaders=content-type;host;x-amz-date;x-amz-target"))))
+
+
+(deftest signed-host
+  (is (= "dynamodb.us-east-1.amazonaws.com"
+         (:host (client/make-client {:endpoint "https://dynamodb.us-east-1.amazonaws.com:443"}))))
+  (is (= "localhost:8000" (:host (client/make-client {:endpoint "http://localhost:8000"}))))
+  (is (= "localhost" (:host (client/make-client {:endpoint "http://localhost:80/"})))))
+
+
+(deftest transient-errors-are-retried
+  (let [[res reqs] (with-server (fn [_ n]
+                                  (case (long n)
+                                    0 [400 {"__type" "com.amazonaws.dynamodb.v20120810#ThrottlingException"
+                                            "message" "slow down"}]
+                                    1 [503 {}]
+                                    [200 {"Items" []}]))
+                     #(client/query % {"TableName" "t"}))]
+    (is (= {"Items" []} res))
+    (is (= 3 (count reqs)))))
+
+
+(deftest errors-are-masked-with-their-cause
+  (let [[e reqs] (with-server (fn [_ _]
+                                [400 {"__type" "com.amazonaws.dynamodb.v20120810#ValidationException"
+                                      "message" "bad expression"}])
+                   #(client/query % {"TableName" "t"}))]
+    (is (= 1 (count reqs)) "a validation error is not retried")
+    (is (= "Database query failed" (ex-message e)))
+    (is (= {:grafir/error :ddb-error
+            :grafir/error-kind :database
+            :operation "Query"
+            :status 400
+            :error-type "ValidationException"
+            :ddb/message "bad expression"}
+           (ex-data e)))
+    (is (not (contains? (ex-data e) :grafir/public?)))
+    (is (= "ValidationException: bad expression" (ex-message (ex-cause e))))))
+
+
+(deftest deadline-bounds-the-http-timeout
+  (let [elapsed (atom nil)
+        [e _] (with-server (fn [_ _] (Thread/sleep 1000) [200 {}])
+                (fn [c]
+                  (let [t0 (System/nanoTime)]
+                    (try
+                      (client/query c {"TableName" "t"} {:timeout-ms 150})
+                      (finally
+                        (reset! elapsed (/ (- (System/nanoTime) t0) 1e6)))))))]
+    (is (= "Timeout" (:error-type (ex-data e))))
+    (is (< (double @elapsed) 900.0))))
+
+
+(defn- key-of
+  [i]
+  {"pk" {"S" (str "K#" i)}})
+
+
+(deftest batch-get-chunks-and-unprocessed-keys
+  (testing "keys are deduplicated, chunked by 100, and UnprocessedKeys are retried"
+    (let [[items reqs] (with-server
+                         (fn [{:keys [body]} n]
+                           (let [ks (get-in body ["RequestItems" "t" "Keys"])
+                                 [done later] (if (zero? (long n)) (split-at 60 ks) [ks []])]
+                             [200 (cond-> {"Responses" {"t" (vec done)}}
+                                    (seq later) (assoc "UnprocessedKeys" {"t" {"Keys" (vec later)}}))]))
+                         #(client/batch-get-item % "t" (concat (map key-of (range 230)) (map key-of (range 10)))
+                                                 {:projection-expression "#a0"
+                                                  :expression-attribute-names {"#a0" "pk"}}))]
+      (is (= (set (map key-of (range 230))) (set items)))
+      (is (= 230 (count items)))
+      (is (= [100 40 100 30] (map #(count (get-in % [:body "RequestItems" "t" "Keys"])) reqs)))
+      (is (every? #(= "#a0" (get-in % [:body "RequestItems" "t" "ProjectionExpression"])) reqs))))
+  (testing "keys still unprocessed after the retry budget raise a masked error"
+    (let [[e reqs] (with-server
+                     (fn [{:keys [body]} _]
+                       [200 {"Responses" {"t" []}
+                             "UnprocessedKeys" {"t" {"Keys" (get-in body ["RequestItems" "t" "Keys"])}}}])
+                     #(client/batch-get-item (assoc % :max-unprocessed-retries 2) "t" [(key-of 1)]))]
+      (is (= 3 (count reqs)))
+      (is (= "Database query failed" (ex-message e)))
+      (is (= "UnprocessedKeys" (:error-type (ex-data e))))))
+  (testing "no keys: no request"
+    (let [[items reqs] (with-server (fn [_ _] [200 {}]) #(client/batch-get-item % "t" []))]
+      (is (= [] items))
+      (is (empty? reqs)))))
