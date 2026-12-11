@@ -105,6 +105,8 @@ To execute, give the adapter a client (`(grafir-ddb/adapter {:client (grafir-ddb
                 :timeout-ms 10000}))}))   ; also bounded by Lambda-Runtime-Deadline-Ms
 ```
 
+`make test-native` builds a standalone `native-image` binary with no reflection or resource configuration and runs it offline (`grafir.core/explain`) and against a live `moto_server` through `ring-lambda-handler`: the binary starts and plans in 10 to 20 ms and answers a Lambda GraphQL invocation over SigV4-signed HTTP in about 15 to 20 ms (see [docs/architecture.md](docs/architecture.md#graalvm-native-image-smoke-test-make-test-native)).
+
 The default `:context-fn` turns authorizer claims (`requestContext.authorizer.jwt.claims` for v2, `requestContext.authorizer.claims` for v1) into `{:sub <sub> :claims claims}`.
 
 ## Verification

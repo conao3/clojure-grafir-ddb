@@ -31,9 +31,11 @@ conao3/clojure-grafir-ddb/
 │   ├── lambda.clj                 # API Gateway v1/v2 <-> Ring and provided.al2023 runtime loop
 │   └── core.clj                   # Public API facade
 ├── test/grafir/ddb/               # Unit tests and ^:integration live DynamoDB tests
+├── smoke/grafir/ddb/smoke_main.clj  # GraalVM native-image smoke entrypoint (`:smoke` alias)
 └── scripts/
     ├── check-generated.sh
-    └── run-ddb-tests.sh           # Starts moto_server unless DYNAMODB_ENDPOINT is set
+    ├── run-ddb-tests.sh           # Starts moto_server unless DYNAMODB_ENDPOINT is set
+    └── run-native-smoke.sh        # make test-native: AOT, native-image, explain and e2e runs
 ```
 
 ## Verified Kernel (`GrafirDdb.Access`)
@@ -119,6 +121,28 @@ Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optiona
 - `apigw-v2->ring` / `ring->apigw-v2` and `apigw-v1->ring` / `ring->apigw-v1` convert events (base64 bodies, cookies, multi-value headers and query parameters) and expose authorizer claims as `:apigw/claims`.
 - `ring-lambda-handler` builds a `grafir.http/ring-handler` per invocation with `:timeout-ms` bounded by `Lambda-Runtime-Deadline-Ms` minus `:deadline-margin-ms`, because `grafir.http/ring-handler` 0.2.0 takes its timeout only from its options.
 - `run-runtime-loop!` polls `/2018-06-01/runtime/invocation/next` and posts to `.../response`, `.../error`, or `/runtime/init/error`.
+
+## GraalVM `native-image` Smoke Test (`make test-native`)
+
+`scripts/run-native-smoke.sh` builds and runs `grafir.ddb.smoke-main` in a temporary directory, so the working tree stays clean:
+
+1. AOT-compiles the entrypoint and every namespace it loads (`-M:smoke`, direct linking, `*warn-on-reflection*`); any reflection warning fails the run.
+2. Runs `native-image --initialize-at-build-time=<packages> -H:+ReportExceptionStackTraces`, where `<packages>` are the top-level packages of the AOT class tree (`borkdude,clojure,grafir,leanfran,malli`). Clojure namespaces load through static initializers, so they are initialized at build time; every top-level form of the smoke namespace is pure for that reason. No `META-INF/native-image` reflection, resource, or proxy configuration is needed: all interop is type-hinted and nothing is read from the classpath at run time. `--no-fallback` is not passed, because GraalVM 25 always builds a standalone image and ignores it.
+3. Runs the binary in `explain` mode: compiles a Single-Table schema (`:auth-mode :strict`, `[:prefix "U#" :ctx/sub]` / `[:begins-with "NOTE#"]` keys, a `:ddb/json-attr :data` type, an `:on-deny :mask` field, and a `:ddb/connection? true` field) and plans queries with `grafir.core/explain` (zero I/O: `GrafirDdb.Access` plus Grafir's `Grafir.Cost` and `Grafir.Cycle` kernels), asserting tenant key binding, static-deny projection omission, an empty plan for an anonymous caller, and a fail-closed `:ddb/empty` step (`:missing-key-operand`) for an authenticated principal without `:sub`.
+4. Starts an ephemeral `moto_server` (unless `DYNAMODB_ENDPOINT` is set) and runs the binary in `e2e` mode: creates and seeds a table with SigV4-signed `java.net.http.HttpClient` calls, then answers API Gateway v2 GraphQL `POST` events through `grafir.ddb.lambda/ring-lambda-handler` (`grafir.http`, `clojure.data.json`, the `GrafirDdb.Access` and `Grafir.Shaper` kernels), asserting JSON payload fields, masking, two connection pages, and `UNAUTHENTICATED` without claims.
+
+Each mode prints `NATIVE_SMOKE_OK`; the same AOT classes also run on the JVM for comparison. Ranges over three runs on x86_64 Linux (6 cores) with GraalVM CE 25.0.5.1 (in-process figures from the last run):
+
+| Measurement | Native binary | JVM (AOT classes) |
+|---|---|---|
+| Binary size | 44.25 MiB (image heap 24.6 MiB, code 19.0 MiB) | |
+| Build time | AOT 11 to 13 s, `native-image` 6 to 7 min (peak RSS 2.7 GiB) | |
+| `explain` wall clock (process start to exit) | 9 to 16 ms | 2940 to 2960 ms |
+| `explain` in process: `compile-schema` / 4 explains | 1.3 ms / 1.6 ms | 50 ms / 71 ms |
+| `e2e` wall clock (including table creation and seeding) | 287 to 344 ms | 4320 to 5170 ms |
+| `e2e` first / second Lambda invocation | 14 to 20 ms / 11 to 16 ms | 227 to 244 ms / 70 to 98 ms |
+
+Most of the native `e2e` time is `moto_server` table creation and seeding (250 to 290 ms). `run-runtime-loop!`, the API Gateway v1 converters, and HTTPS are compiled into the image but not exercised by the smoke run, and the measurements are x86_64 rather than the `provided.al2023` `arm64` target.
 
 ## Known Limits
 
