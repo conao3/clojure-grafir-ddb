@@ -1,0 +1,15 @@
+name = "grafir-ddb-audit"
+defaultTargets = ["Audit"]
+
+[[lean_lib]]
+name = "Audit"
+globs = ["Audit.+"]
+
+[[require]]
+name = "grafir_ddb"
+path = "../lean"
+
+[[require]]
+name = "assay"
+git = "https://github.com/conao3/lean-leanassay"
+rev = "1d78db6113d897ac9a31678e53b782840d47d5c1"

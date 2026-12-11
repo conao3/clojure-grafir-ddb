@@ -1,0 +1,104 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="grafir-ddb: Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir" width="880">
+</p>
+
+<p align="center"><strong>Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir</strong></p>
+
+<p align="center">
+  <a href="https://clojars.org/io.github.conao3/grafir-ddb"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir-ddb.svg" alt="Clojars"></a>
+  <a href="https://github.com/conao3/clojure-grafir-ddb/releases"><img src="https://img.shields.io/github/v/release/conao3/clojure-grafir-ddb" alt="GitHub Release"></a>
+  <a href="https://github.com/conao3/clojure-grafir-ddb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/clojure-grafir-ddb" alt="License: Apache-2.0"></a>
+  <a href="deps.edn"><img src="https://img.shields.io/badge/Clojure-1.12.8-5881D8" alt="Clojure 1.12.8"></a>
+  <a href="lean/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
+  <a href="https://github.com/conao3/clojure-grafir-ddb/stargazers"><img src="https://img.shields.io/github/stars/conao3/clojure-grafir-ddb?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-example">Quick Example</a> |
+  <a href="#installation-depsedn">Installation</a> |
+  <a href="#aws-lambda-and-graalvm-native-image">Lambda & Native Image</a> |
+  <a href="#verification">Verification</a> |
+  <a href="#documentation">Documentation</a> |
+  <a href="#development">Development</a> |
+  <a href="#license">License</a>
+</p>
+
+# grafir-ddb
+
+`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source Amazon DynamoDB adapter and AWS Lambda (`provided.al2023`) runtime helper for [Grafir](https://github.com/conao3/clojure-grafir). It compiles GraphQL operations into inspectable DynamoDB request plans (`GetItem`, `Query`, `BatchGetItem`) before any network I/O, enforces Single-Table tenant key binding and projection minimization through a Lean 4 verified kernel, and talks to DynamoDB using only JDK `java.net.http.HttpClient` and SigV4 with zero AWS Java SDK v2 dependencies.
+
+**Name Origin:** `grafir-ddb` pairs **Grafir** (the inspectable Plan-IR GraphQL engine) with **DDB** (Amazon DynamoDB).
+
+**Primary Use Case:** A JVM Clojure or GraalVM `native-image` AWS Lambda engineer inspects every DynamoDB `GetItem`, `Query`, and `BatchGetItem` request, tenant partition key binding, `ProjectionExpression`, and `FilterExpression` as plain EDN before touching AWS, catching unintended `Scan`s and cross-tenant key leaks in millisecond unit tests.
+
+## Quick Example
+
+```clojure
+(require '[grafir.core :as grafir]
+         '[grafir.ddb.core :as grafir-ddb])
+
+(def compiled
+  (grafir/compile-schema
+    {:adapters {:ddb (grafir-ddb/adapter)}
+     :auth-mode :strict
+     :types {:Note {:ddb/table "app-main"
+                    :fields {:id    {:type [:non-null :ID]}
+                             :title {:type [:non-null :String]}
+                             :notes {:type :String
+                                     :auth [:role :admin]
+                                     :on-deny :mask}}}
+             :Query {:fields {:notes {:type [:list :Note]
+                                      :auth [:authenticated]
+                                      :args {:limit {:type :Int :default 20 :max 50}}
+                                      :adapter :ddb
+                                      :ddb/table "app-main"
+                                      :ddb/op :query
+                                      :ddb/pk [:prefix "U#" :ctx/sub]
+                                      :ddb/sk [:begins-with "NOTE#"]}}}}}))
+
+(grafir/explain compiled
+  "query ListNotes($limit: Int = 20) { notes(limit: $limit) { id title notes } }"
+  {:variables {:limit 20}
+   :ctx {:sub "u-42" :roles #{:member}}})
+```
+
+Returns an immutable Plan IR EDN map without AWS credentials or network access:
+- Partition key bound to `"U#u-42"`, sort key condition `begins_with(#sk, :sk0)` with `"NOTE#"`.
+- Statically denied `:notes` omitted from `ProjectionExpression`.
+- Any missing `:ctx/sub` fails closed before emitting a DynamoDB request.
+
+## Installation (`deps.edn`)
+
+```clojure
+{:deps {io.github.conao3/grafir     {:mvn/version "0.2.0"}
+        io.github.conao3/grafir-ddb {:mvn/version "0.1.0"}}}
+```
+
+## AWS Lambda and GraalVM `native-image`
+
+`grafir.ddb.lambda` bridges API Gateway HTTP API (v2) and REST API (v1) events to `grafir.http/ring-handler` and includes a zero-dependency `provided.al2023` Custom Runtime loop (`run-runtime-loop!`) using `java.net.http.HttpClient`. All namespaces compile with zero reflection warnings and run cleanly under GraalVM `native-image`.
+
+## Verification
+
+Core access safety (fail-closed key templates, Scan rejection, static-deny projection omission, and 100-key `BatchGetItem` chunking) is proved in Lean 4 (`lean/`), mutation-audited with `leanassay` (`audit/`, 0 holes), and compiled to Clojure (`src/grafir/ddb/generated/`) via `leanfran`. End-to-end execution is verified against a live HTTP DynamoDB server (`moto_server` or `DYNAMODB_ENDPOINT`) and GraalVM `native-image`.
+
+## Documentation
+
+- [CHARTER.md](CHARTER.md): Immutable product purpose and invariants.
+- [REQUIREMENTS.md](REQUIREMENTS.md): Ideal user-facing requirements.
+- [docs/architecture.md](docs/architecture.md): Internal architecture, Lean kernel, and Lambda integration.
+
+## Development
+
+```bash
+nix develop
+make check        # format check, Lean build, generated-code check, lint, unit + live HTTP DynamoDB tests
+make audit        # Lean 4 mutation audit via leanassay (0 holes)
+make test-ddb     # Live HTTP DynamoDB integration tests (moto_server or DYNAMODB_ENDPOINT)
+make test-native  # GraalVM native-image smoke build and execution test
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,19 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}
+        org.clojure/data.json {:mvn/version "2.5.2"}
+        io.github.conao3/grafir {:mvn/version "0.2.0"}
+        io.github.conao3/leanfran {:mvn/version "0.17.0"}}
+ :aliases
+ {:test {:extra-paths ["test"]
+         :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                      org.clojure/test.check {:mvn/version "1.1.3"}}
+         :main-opts ["-m" "kaocha.runner"]}
+  :smoke {:extra-paths ["smoke"]}
+  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}
+                 slipset/deps-deploy {:mvn/version "0.2.5"}}
+          :ns-default build
+          :build/project {:lib io.github.conao3/grafir-ddb
+                          :version "0.1.0"
+                          :description "Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir with a Lean 4 verified access kernel."
+                          :url "https://github.com/conao3/clojure-grafir-ddb"
+                          :license "Apache-2.0"}}}}

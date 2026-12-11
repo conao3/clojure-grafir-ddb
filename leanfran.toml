@@ -1,0 +1,6 @@
+[[generate]]
+lang = "clojure"
+lake-dir = "lean"
+output-dir = "src"
+path = "grafir.ddb.generated"
+modules = ["GrafirDdb.Access"]

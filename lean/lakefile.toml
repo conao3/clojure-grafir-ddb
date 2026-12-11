@@ -1,0 +1,6 @@
+name = "grafir_ddb"
+defaultTargets = ["GrafirDdb"]
+
+[[lean_lib]]
+name = "GrafirDdb"
+globs = ["GrafirDdb.+"]
