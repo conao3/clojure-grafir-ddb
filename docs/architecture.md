@@ -48,10 +48,12 @@ conao3/clojure-grafir-ddb/
 
 Core DynamoDB safety decisions are implemented and proved in Lean 4, audited with `leanassay` (0 holes), and compiled to Clojure via `leanfran`:
 
-1. **Key-template fail-closed validation**: `evalTemplate` rejects any template containing a missing (`none`) dynamic part so `pk = "U#<sub>"` can never silently degrade into `"U#"`.
-2. **Operation access safety (`planOp`)**: rejects `Scan`, requires a bound partition key for `GetItem`/`Query`/`BatchGetItem`, and requires a bound sort key for `GetItem` on composite-key tables.
-3. **Projection non-interference (`buildProjection`)**: statically denied masked attributes never appear in the emitted projection list, while requested allowed fields and required helper keys are preserved deterministically without duplicates.
-4. **100-key `BatchGetItem` chunking (`chunkKeys`)**: partitions arbitrary key arrays into chunks of size `1 <= len <= 100` whose concatenation equals the deduplicated input keys in exact order.
+1. **Key-template fail-closed validation**: `evalTemplate` rejects any template that is empty, contains a missing (`none`) dynamic part, or evaluates to an empty string, so `pk = "U#<sub>"` can never silently degrade into `"U#"`.
+2. **Operation access safety (`validateAccess`)**: rejects `Scan`, requires a bound partition key for `GetItem`/`Query`/`BatchGetItem`, requires a bound sort key for `GetItem` on composite-key tables, and rejects an empty `BatchGetItem`.
+3. **Projection non-interference (`buildProjection`)**: statically denied masked attributes and empty names never appear in the emitted projection list, inserting or removing statically denied entries never changes it, and requested allowed fields and required helper keys are preserved in first-seen order without duplicates.
+4. **100-key `BatchGetItem` chunking (`dedupKeys`, `chunkKeys`, `chunkBatchKeys`)**: deduplicates keys in first-seen order and partitions them into chunks of size `1 <= len <= 100` (every chunk but the last one full) whose concatenation equals the deduplicated keys in exact order.
+
+`grafir.ddb.kernel` lowers plain Clojure data into these functions and lifts the results: `eval-template` (string literals and `{:value v}` operands, `nil` on failure), `validate-access` (an `{:op ...}` map to an `:allow` or `:reject-*` keyword), `build-projection` (`{:name n :kind k}` entries to a vector of names), and `dedup-keys`, `chunk-keys`, `chunk-batch-keys` (string keys to vectors of chunks).
 
 ## Adapter Contract and Execution
 

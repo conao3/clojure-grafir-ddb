@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
 
-leanfran generate --output-dir "$TMP"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
 
-diff -ruN src/grafir/ddb/generated "$TMP/grafir/ddb/generated"
+sed -e "s|output-dir = \"src\"|output-dir = \"$tmp_dir/src\"|" \
+    -e "s|lake-dir = \"lean\"|lake-dir = \"$repo_root/lean\"|" \
+    leanfran.toml > "$tmp_dir/leanfran.toml"
+
+leanfran generate --dir "$tmp_dir" >/dev/null
+
+diff -ruN "$repo_root/src/grafir/ddb/generated" "$tmp_dir/src/grafir/ddb/generated"
+
 git diff --exit-code -- src/grafir/ddb/generated
 test -z "$(git ls-files --others --exclude-standard -- src/grafir/ddb/generated)"

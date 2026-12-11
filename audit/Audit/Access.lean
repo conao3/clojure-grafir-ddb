@@ -1,0 +1,47 @@
+import Assay
+import GrafirDdb.Access
+
+open Plausible GrafirDdb.Access
+
+/-! Strings come from a small alphabet that includes the empty string, so that duplicate keys,
+empty attribute names, and empty key templates are frequent. -/
+
+instance (priority := high) : Arbitrary String := ⟨Gen.elements ["a", "b", "ab", ""] (by decide)⟩
+
+#assay GrafirDdb.Access.evalTemplate GrafirDdb.Access.joinParts GrafirDdb.Access.KeyPart.text
+  GrafirDdb.Access.KeyPart.isMissing using
+  GrafirDdb.Access.evalTemplate_spec GrafirDdb.Access.evalTemplate_none_of_missing
+  GrafirDdb.Access.evalTemplate_prefix_missing GrafirDdb.Access.evalTemplate_empty
+  GrafirDdb.Access.evalTemplate_nonempty GrafirDdb.Access.evalTemplate_all_present
+  GrafirDdb.Access.KeyPart.text_lit GrafirDdb.Access.KeyPart.text_dyn
+  GrafirDdb.Access.KeyPart.isMissing_iff GrafirDdb.Access.joinParts_eq
+  GrafirDdb.Access.any_isMissing_iff
+
+#assay GrafirDdb.Access.validateAccess using
+  GrafirDdb.Access.validateAccess_spec GrafirDdb.Access.validateAccess_rejects_scan
+  GrafirDdb.Access.validateAccess_requires_pk GrafirDdb.Access.validateAccess_missing_pk
+  GrafirDdb.Access.validateAccess_getItem_composite_requires_sk
+  GrafirDdb.Access.validateAccess_batchGet_nonempty GrafirDdb.Access.validateAccess_allow_iff
+
+#assay GrafirDdb.Access.dedupKeys using
+  GrafirDdb.Access.dedupKeys_empty GrafirDdb.Access.dedupKeys_push GrafirDdb.Access.dedupKeys_mem
+  GrafirDdb.Access.dedupKeys_nodup GrafirDdb.Access.dedupKeys_of_nodup
+
+#assay GrafirDdb.Access.buildProjection using
+  GrafirDdb.Access.buildProjection_spec GrafirDdb.Access.buildProjection_mem
+  GrafirDdb.Access.buildProjection_no_staticDeny GrafirDdb.Access.buildProjection_omits_denied
+  GrafirDdb.Access.buildProjection_preserves_allowed GrafirDdb.Access.buildProjection_nodup
+  GrafirDdb.Access.buildProjection_nonempty_names
+  GrafirDdb.Access.buildProjection_filter_staticDeny
+  GrafirDdb.Access.buildProjection_insert_staticDeny
+
+set_option assay.maxSize 12 in
+#assay GrafirDdb.Access.chunkList GrafirDdb.Access.chunkKeys GrafirDdb.Access.chunkBatchKeys
+  GrafirDdb.Access.maxBatchGetKeys using
+  GrafirDdb.Access.chunkList_succ_cons GrafirDdb.Access.chunkList_flatten
+  GrafirDdb.Access.chunkList_bounds GrafirDdb.Access.chunkList_full
+  GrafirDdb.Access.chunkKeys_bounds GrafirDdb.Access.chunkKeys_flatten GrafirDdb.Access.chunkKeys_full
+  GrafirDdb.Access.chunkKeys_nodup GrafirDdb.Access.maxBatchGetKeys_eq
+  GrafirDdb.Access.chunkBatchKeys_eq GrafirDdb.Access.chunkBatchKeys_bounds
+  GrafirDdb.Access.chunkBatchKeys_flatten
+  GrafirDdb.Access.chunkBatchKeys_empty GrafirDdb.Access.chunkBatchKeys_nodup
