@@ -5,7 +5,8 @@
     [clojure.data.json :as json]
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
-    [grafir.ddb.client :as client])
+    [grafir.ddb.client :as client]
+    [grafir.ddb.closing-peer :as peer])
   (:import
     (com.sun.net.httpserver
       HttpExchange
@@ -143,3 +144,26 @@
     (let [[items reqs] (with-server (fn [_ _] [200 {}]) #(client/batch-get-item % "t" []))]
       (is (= [] items))
       (is (empty? reqs)))))
+
+
+(deftest closing-peer-connections-are-retried
+  (doseq [mode [:drop-reused :reset-reused :close-after-response :close-idle]]
+    (testing (str mode)
+      (let [p (peer/start {:mode mode
+                           :respond (fn [{:keys [body]}]
+                                      [200 {"Content-Type" "application/x-amz-json-1.0"}
+                                       (json/write-str {"Item" (get (json/read-str body) "Key")})])})
+            c (client/make-client {:endpoint (str "http://127.0.0.1:" (:port p))
+                                   :region "us-east-1"
+                                   :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                   :base-backoff-ms 1
+                                   :timeout-ms 5000})]
+        (try
+          (is (= {"Item" {"pk" {"S" "a"}}} (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "a"}}})))
+          (when (= :close-idle mode) (Thread/sleep 250))
+          (is (= {"Item" {"pk" {"S" "b"}}} (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "b"}}})))
+          (is (= 2 (count @(:served p))) "each call is answered once")
+          (when (#{:drop-reused :reset-reused} mode)
+            (is (= 1 @(:dropped p)) "the second call first met the closed pooled connection"))
+          (finally
+            (peer/stop p)))))))

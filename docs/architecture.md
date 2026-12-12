@@ -114,13 +114,13 @@ Cursors are URL-safe Base64 JSON `ExclusiveStartKey` maps (`codec/encode-cursor`
 
 ## Transport (`grafir.ddb.client`, `grafir.ddb.sigv4`)
 
-Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optional `x-amz-security-token`, `x-amz-target`) over an HTTP/1.1 `java.net.http.HttpClient`. The remaining request budget (`:timeout-ms` from Grafir) is the `HttpRequest` timeout of every attempt. HTTP 5xx, throttling, and network errors are retried with exponential backoff while the budget lasts. Failures throw `ex-info "Database query failed"` with `{:grafir/error :ddb-error :grafir/error-kind :database :operation :status :error-type}` and the original error as cause; they are never public, so clients see `Internal server error` and `:on-error` sees the cause.
+Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optional `x-amz-security-token`, `x-amz-target`) over an HTTP/1.1 `java.net.http.HttpClient`. The remaining request budget (`:timeout-ms` from Grafir) is the `HttpRequest` timeout of every attempt. HTTP 5xx, throttling, and connection-level `IOException`s (including a pooled keep-alive connection the peer closed) are retried with exponential backoff while the budget lasts; timeouts are not retried. Failures throw `ex-info "Database query failed"` with `{:grafir/error :ddb-error :grafir/error-kind :database :operation :status :error-type}` and the original error as cause; they are never public, so clients see `Internal server error` and `:on-error` sees the cause.
 
 ## AWS Lambda (`grafir.ddb.lambda`)
 
 - `apigw-v2->ring` / `ring->apigw-v2` and `apigw-v1->ring` / `ring->apigw-v1` convert events (base64 bodies, cookies, multi-value headers and query parameters) and expose authorizer claims as `:apigw/claims`.
 - `ring-lambda-handler` builds a `grafir.http/ring-handler` per invocation with `:timeout-ms` bounded by `Lambda-Runtime-Deadline-Ms` minus `:deadline-margin-ms`, because `grafir.http/ring-handler` 0.2.0 takes its timeout only from its options.
-- `run-runtime-loop!` polls `/2018-06-01/runtime/invocation/next` and posts to `.../response`, `.../error`, or `/runtime/init/error`.
+- `run-runtime-loop!` polls `/2018-06-01/runtime/invocation/next` and posts to `.../response`, `.../error`, or `/runtime/init/error`. Each Runtime API request is sent again, at most twice with a 10 ms then 20 ms backoff, after a connection-level `IOException` (such as `HTTP/1.1 header parser received no bytes`, `Connection reset`, or `Broken pipe` from a pooled keep-alive connection that the Runtime API closed while the execution environment was frozen). `HttpTimeoutException`s and HTTP status responses are never retried, so a result is posted again only when its connection failed.
 
 ## GraalVM `native-image` Smoke Test (`make test-native`)
 

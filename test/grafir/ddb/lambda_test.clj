@@ -1,16 +1,22 @@
 (ns grafir.ddb.lambda-test
   (:require
     [clojure.data.json :as json]
+    [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
     [grafir.core :as grafir]
+    [grafir.ddb.closing-peer :as peer]
     [grafir.ddb.lambda :as lambda])
   (:import
     (com.sun.net.httpserver
       HttpExchange
       HttpHandler
       HttpServer)
+    (java.io
+      IOException)
     (java.net
       InetSocketAddress)
+    (java.net.http
+      HttpClient)
     (java.nio.charset
       StandardCharsets)
     (java.util
@@ -263,3 +269,102 @@
                @posts))
         (finally
           (.stop server 0))))))
+
+
+(defn- closing-runtime
+  "A closing-peer Runtime API serving `n` invocations `req-1` .. `req-n` with
+  event `{\"n\" i}`, answering POSTs with 202 and `/invocation/next` with
+  `next-status` once the events run out."
+  [mode n]
+  (let [counter (atom 0)]
+    (peer/start
+      {:mode mode
+       :respond (fn [{:keys [method path]}]
+                  (if (and (= "GET" method) (str/ends-with? path "/invocation/next"))
+                    (let [i (swap! counter inc)]
+                      (if (<= i n)
+                        [200 {"Lambda-Runtime-Aws-Request-Id" (str "req-" i)
+                              "Lambda-Runtime-Deadline-Ms" (str (+ (System/currentTimeMillis) 30000))}
+                         (json/write-str {"n" i})]
+                        [500 {} ""]))
+                    [202 {} ""]))})))
+
+
+(defn- post-paths
+  [served]
+  (->> served (filter #(= "POST" (:method %))) (mapv :path)))
+
+
+(deftest runtime-loop-survives-a-closing-peer
+  (doseq [mode [:drop-reused :reset-reused :close-after-response :close-idle]]
+    (testing (str mode)
+      (let [rt (closing-runtime mode 4)
+            seen (atom [])]
+        (try
+          (is (= 4 (lambda/run-runtime-loop!
+                     {:handler (fn [event _]
+                                 (swap! seen conj (get event "n"))
+                                 (when (= :close-idle mode) (Thread/sleep 250))
+                                 (if (= 2 (get event "n"))
+                                   (throw (ex-info "handler failed" {}))
+                                   {"ok" (get event "n")}))
+                      :runtime-api (str "127.0.0.1:" (:port rt))
+                      :max-invocations 4})))
+          (is (= [1 2 3 4] @seen))
+          (is (= ["/2018-06-01/runtime/invocation/req-1/response"
+                  "/2018-06-01/runtime/invocation/req-2/error"
+                  "/2018-06-01/runtime/invocation/req-3/response"
+                  "/2018-06-01/runtime/invocation/req-4/response"]
+                 (post-paths @(:served rt)))
+              "every result is posted exactly once")
+          (when (#{:drop-reused :reset-reused} mode)
+            (is (pos? (long @(:dropped rt))) "the peer closed reused connections"))
+          (finally
+            (peer/stop rt)))))))
+
+
+(deftest runtime-init-error-survives-a-closing-peer
+  (let [rt (closing-runtime :drop-reused 0)
+        api (str "127.0.0.1:" (:port rt))
+        client (HttpClient/newHttpClient)]
+    (try
+      (dotimes [_ 2]
+        (is (zero? (lambda/run-runtime-loop! {:init (fn [] (throw (IllegalStateException. "no config")))
+                                              :runtime-api api
+                                              :http-client client}))))
+      (is (= ["/2018-06-01/runtime/init/error" "/2018-06-01/runtime/init/error"]
+             (post-paths @(:served rt))))
+      (is (pos? (long @(:dropped rt))))
+      (finally
+        (peer/stop rt)))))
+
+
+(deftest runtime-retries-are-bounded
+  (testing "a POST to an always-closing peer fails after three attempts"
+    (let [rt (peer/start {:mode :drop-all :respond (fn [_] [202 {} ""])})]
+      (try
+        (is (thrown? IOException
+              (lambda/run-runtime-loop! {:init (fn [] (throw (IllegalStateException. "no config")))
+                                         :runtime-api (str "127.0.0.1:" (:port rt))})))
+        (is (= 3 @(:dropped rt)))
+        (finally
+          (peer/stop rt)))))
+  (testing "/invocation/next on an always-closing peer fails"
+    (let [rt (peer/start {:mode :drop-all :respond (fn [_] [202 {} ""])})]
+      (try
+        (is (thrown? IOException
+              (lambda/run-runtime-loop! {:handler (fn [_ _] {})
+                                         :runtime-api (str "127.0.0.1:" (:port rt))
+                                         :max-invocations 1})))
+        (finally
+          (peer/stop rt)))))
+  (testing "an HTTP status from /invocation/next is never retried"
+    (let [rt (closing-runtime :close-after-response 0)]
+      (try
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"/invocation/next failed"
+              (lambda/run-runtime-loop! {:handler (fn [_ _] {})
+                                         :runtime-api (str "127.0.0.1:" (:port rt))
+                                         :max-invocations 1})))
+        (is (= 1 (count @(:served rt))))
+        (finally
+          (peer/stop rt))))))

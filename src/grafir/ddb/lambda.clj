@@ -19,6 +19,7 @@
     (java.io
       ByteArrayInputStream
       ByteArrayOutputStream
+      IOException
       InputStream)
     (java.net
       URI
@@ -29,7 +30,8 @@
       HttpRequest
       HttpRequest$BodyPublishers
       HttpResponse
-      HttpResponse$BodyHandlers)
+      HttpResponse$BodyHandlers
+      HttpTimeoutException)
     (java.nio.charset
       StandardCharsets)
     (java.time
@@ -316,6 +318,35 @@
       (.build)))
 
 
+(def ^:private runtime-max-retries
+  2)
+
+
+(def ^:private runtime-base-backoff-ms
+  10)
+
+
+(defn- with-runtime-retry
+  "Call `(f)`, calling it again up to `runtime-max-retries` times after a
+  connection-level `IOException` (a pooled keep-alive connection the peer
+  closed, a reset, a broken pipe). Timeouts and HTTP status responses are
+  never retried."
+  [f]
+  (loop [attempt 0]
+    (let [outcome (try
+                    {:ok (f)}
+                    (catch HttpTimeoutException e
+                      (throw e))
+                    (catch IOException e
+                      (if (< attempt (long runtime-max-retries))
+                        {:retry e}
+                        (throw e))))]
+      (if (contains? outcome :ok)
+        (:ok outcome)
+        (do (Thread/sleep (* (long runtime-base-backoff-ms) (bit-shift-left 1 attempt)))
+            (recur (inc attempt)))))))
+
+
 (defn- runtime-uri
   ^URI [api path]
   (URI/create (str "http://" api runtime-prefix path)))
@@ -329,7 +360,9 @@
                     (.POST (HttpRequest$BodyPublishers/ofString body)))]
     (doseq [[k v] headers]
       (.header builder ^String k ^String v))
-    (.statusCode ^HttpResponse (.send client (.build builder) (HttpResponse$BodyHandlers/discarding)))))
+    (let [req (.build builder)]
+      (with-runtime-retry
+        #(.statusCode ^HttpResponse (.send client req (HttpResponse$BodyHandlers/discarding)))))))
 
 
 (defn- header
@@ -348,7 +381,7 @@
   (let [req (-> (HttpRequest/newBuilder (runtime-uri api "/invocation/next"))
                 (.GET)
                 (.build))
-        ^HttpResponse resp (.send client req (HttpResponse$BodyHandlers/ofString))
+        ^HttpResponse resp (with-runtime-retry #(.send client req (HttpResponse$BodyHandlers/ofString)))
         deadline (header resp "Lambda-Runtime-Deadline-Ms")]
     (when-not (= 200 (.statusCode resp))
       (throw (ex-info "Lambda Runtime API /invocation/next failed" {:status (.statusCode resp)})))
@@ -374,7 +407,13 @@
   Each invocation reads `/invocation/next`, decodes the JSON event, calls the
   handler with `{:request-id :deadline-ms :function-arn :trace-id}`, and
   posts the JSON result to `/invocation/<id>/response`, or the error to
-  `/invocation/<id>/error`. Returns the number of invocations handled."
+  `/invocation/<id>/error`. Returns the number of invocations handled.
+
+  Every Runtime API request is sent again, at most twice and after a short
+  backoff, when it fails with a connection-level `IOException`, such as a
+  pooled keep-alive connection that the Runtime API closed while the
+  execution environment was frozen. HTTP status responses and timeouts are
+  never retried."
   [{:keys [handler init runtime-api max-invocations http-client]}]
   (let [api (or runtime-api (System/getenv "AWS_LAMBDA_RUNTIME_API")
                 (throw (ex-info "AWS_LAMBDA_RUNTIME_API is not set" {})))
