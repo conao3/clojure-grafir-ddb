@@ -24,6 +24,7 @@
     (is (= {"N" "12345678901234567890"} (codec/encode-value 12345678901234567890N)))
     (is (= {"N" "0.1"} (codec/encode-value 0.1M)))
     (is (= {"N" "1.5"} (codec/encode-value 1.5)))
+    (is (= {"N" "0.1"} (codec/encode-value (float 0.1))))
     (is (= 42 (codec/decode-value {"N" "42"})))
     (is (instance? Long (codec/decode-value {"N" "42"})))
     (is (= 42 (codec/decode-value {"N" "42.000"})))
@@ -47,15 +48,20 @@
   (testing "sets encode sorted and decode as sets"
     (is (= {"SS" ["a" "b" "c"]} (codec/encode-value #{"c" "a" "b"})))
     (is (= {"NS" ["1" "2.5"]} (codec/encode-value #{2.5M 1})))
+    (is (= {"NS" ["1"]} (codec/encode-value #{1 1.0 1.00M})))
     (is (= #{"a" "b"} (codec/decode-value {"SS" ["a" "b"]})))
     (is (= #{1 2.5M} (codec/decode-value {"NS" ["1" "2.5"]})))
     (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value #{})))
     (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value #{"a" 1}))))
   (testing "BS decodes to a vector of byte arrays"
-    (let [av (codec/encode-value #{(.getBytes "x" StandardCharsets/UTF_8)})
+    (let [av (codec/encode-value (set [(.getBytes "x" StandardCharsets/UTF_8)
+                                       (.getBytes "x" StandardCharsets/UTF_8)]))
           [b] (codec/decode-value av)]
       (is (= {"BS" ["eA=="]} av))
       (is (= "x" (String. ^bytes b StandardCharsets/UTF_8)))))
+  (testing "namespaced keys are preserved in keyword-keyed item and nested maps"
+    (is (= {:ns/parent {:ns/child nil}}
+           (codec/decode-item {:ns/parent {:M {:ns/child {:NULL true}}}}))))
   (testing "malformed AttributeValues are rejected"
     (is (thrown? clojure.lang.ExceptionInfo (codec/decode-value {"S" "a" "N" "1"})))
     (is (thrown? clojure.lang.ExceptionInfo (codec/decode-value {"X" 1})))))
@@ -99,12 +105,22 @@
       (is (re-matches #"[A-Za-z0-9_-]+" c))
       (is (= c (codec/encode-cursor (into {} (reverse (seq k))))))
       (is (= k (codec/decode-cursor c)))))
+  (testing "valid composite binary keys can produce cursors longer than 4096 characters"
+    (let [k {"pk" (codec/encode-value (byte-array 2048))
+             "sk" (codec/encode-value (byte-array 1024))}
+          cursor (codec/encode-cursor k)]
+      (is (< 4096 (count cursor)))
+      (is (= k (codec/decode-cursor cursor)))))
   (testing "malformed cursors are public BAD_USER_INPUT errors"
     (doseq [bad [nil "" "!!!" "bm90IGpzb24"
                  (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) (.getBytes "[1]" StandardCharsets/UTF_8))
                  (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
                                   (.getBytes "{\"pk\":{\"M\":{}}}" StandardCharsets/UTF_8))
-                 (str/join (repeat 5000 "A"))]]
+                 (codec/encode-cursor {"pk" {"N" "1e126"}})
+                 (codec/encode-cursor {"pk" {"N" "not-a-number"}})
+                 (codec/encode-cursor {"pk" {"B" "not-base64"}})
+                 (codec/encode-cursor {"pk" {"S" ""}})
+                 (str/join (repeat 66000 "A"))]]
       (let [e (try (codec/decode-cursor bad) nil (catch clojure.lang.ExceptionInfo e e))]
         (is (some? e) (pr-str bad))
         (is (= {:grafir/public? true

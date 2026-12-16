@@ -64,7 +64,7 @@
   #{:ddb/table :ddb/op :ddb/pk :ddb/sk :ddb/pk-attr :ddb/sk-attr :ddb/index :ddb/pk-type
     :ddb/sk-type :ddb/args :ddb/filters :ddb/row-authz :ddb/connection? :ddb/max-pages
     :ddb/scan-forward :ddb/max-in-values :ddb/table-key-attrs :ddb/consistent-read?
-    :ddb/page-size})
+    :ddb/page-size :ddb/return-consumed-capacity})
 
 
 (defn- schema-error
@@ -461,6 +461,9 @@
                  default-max-in-values)
         page-size (when (contains? field-def :ddb/page-size)
                     (positive-int! (:ddb/page-size field-def) :ddb/page-size where))
+        capacity-mode (:ddb/return-consumed-capacity field-def)
+        _ (when (and (some? capacity-mode) (not (contains? #{:none :total :indexes} capacity-mode)))
+            (throw (schema-error (str ":ddb/return-consumed-capacity on " where " must be :none, :total, or :indexes") {})))
         scan-forward (:ddb/scan-forward field-def)
         _ (when (and (some? scan-forward) (not (boolean? scan-forward)))
             (throw (schema-error (str ":ddb/scan-forward on " where " must be a boolean") {})))
@@ -494,6 +497,7 @@
       (true? connection?) (assoc :ddb/connection? true)
       (some? scan-forward) (assoc :ddb/scan-forward scan-forward)
       (some? page-size) (assoc :ddb/page-size page-size)
+      (some? capacity-mode) (assoc :ddb/return-consumed-capacity (str/upper-case (name capacity-mode)))
       (true? (:ddb/consistent-read? field-def)) (assoc :ddb/consistent-read? true))))
 
 
@@ -987,12 +991,16 @@
   types), carries attributes other than the cursor attributes, or whose
   partition key differs from the bound one (a cursor from another partition
   or tenant)."
-  [cursor-key {:keys [cursor-attrs pk-attr pk-tag sk-attr sk-tag pk-av]}]
-  (let [tag-of (fn [a] (some-> (get cursor-key a) keys first))]
+  [cursor-key {:keys [cursor-attrs required-cursor-attrs pk-attr pk-tag sk-attr sk-tag pk-av]}]
+  (let [tag-of (fn [a] (some-> (get cursor-key a) keys first))
+        attrs (set (keys cursor-key))]
     (when-not (and (= pk-tag (tag-of pk-attr))
                    (or (nil? sk-attr) (= sk-tag (tag-of sk-attr)))
-                   (every? (set cursor-attrs) (keys cursor-key))
-                   (or (nil? pk-av) (= pk-av (get cursor-key pk-attr))))
+                   (every? attrs required-cursor-attrs)
+                   (every? (set cursor-attrs) attrs)
+                   (or (nil? pk-av)
+                       (= (codec/canonical-key-value pk-av)
+                          (codec/canonical-key-value (get cursor-key pk-attr)))))
       (throw (ex-info "Invalid pagination cursor"
                       {:grafir/public? true
                        :grafir/error :invalid-cursor
@@ -1050,12 +1058,15 @@
         sk-attr (or (:ddb/sk-attr fmeta)
                     (when-not index (:ddb/sk-attr tmeta))
                     (when sk "sk"))
-        table-keys (or (:ddb/table-key-attrs fmeta)
-                       (:ddb/table-key-attrs tmeta)
-                       (vec (distinct (remove nil? [(or (:ddb/pk-attr tmeta) "pk")
-                                                    (or (:ddb/sk-attr tmeta) "sk")]))))
+        explicit-table-keys (or (:ddb/table-key-attrs fmeta) (:ddb/table-key-attrs tmeta))
+        type-pk (or (:ddb/pk-attr tmeta) "pk")
+        type-sk (:ddb/sk-attr tmeta)
+        table-keys (or explicit-table-keys [type-pk (or type-sk "sk")])
         key-attrs (vec (remove nil? [pk-attr sk-attr]))
         cursor-attrs (vec (distinct (concat key-attrs (when index table-keys))))
+        required-cursor-attrs (into key-attrs (when index
+                                                (or explicit-table-keys
+                                                    (cond-> [type-pk] type-sk (conj type-sk)))))
         attr-of (fn [k] (field-attr node-def k))
         ;; Fail-closed key binding
         parent-key (when child? (or (:parent-key-field step-ctx) (plan-parent-key step-ctx)))
@@ -1155,12 +1166,14 @@
             start-key (when (and connection? (some? cursor-arg))
                         (let [k (codec/decode-cursor cursor-arg)]
                           (validate-cursor-key! k {:cursor-attrs cursor-attrs
+                                                   :required-cursor-attrs required-cursor-attrs
                                                    :pk-attr pk-attr
                                                    :pk-tag (name (:ddb/pk-type fmeta))
                                                    :sk-attr sk-attr
                                                    :sk-tag (when sk-attr (name (:ddb/sk-type fmeta)))
                                                    :pk-av pk-av})
                           k))
+            capacity-mode (:ddb/return-consumed-capacity fmeta)
             names (registry-names reg)
             values (registry-values reg)
             page-size (or (:ddb/page-size fmeta) (if connection? (inc (long limit)) limit))
@@ -1185,7 +1198,8 @@
                                                  sk-attr (assoc sk-attr (sk-av-of (first sk-values))))
                                          "ProjectionExpression" projection
                                          "ExpressionAttributeNames" names}
-                                  (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)))
+                                  (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)
+                                  capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode)))
 
             :batch-get
             (assoc common
@@ -1199,7 +1213,8 @@
                    :ddb/request (cond-> {"TableName" table
                                          "ProjectionExpression" projection
                                          "ExpressionAttributeNames" names}
-                                  (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)))
+                                  (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)
+                                  capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode)))
 
             :query
             (cond-> (assoc common
@@ -1215,7 +1230,8 @@
                                           index (assoc "IndexName" index)
                                           filter-expr (assoc "FilterExpression" filter-expr)
                                           start-key (assoc "ExclusiveStartKey" start-key)
-                                          (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)))
+                                          (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)
+                                          capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode)))
               child? (assoc :ddb/key-template (cond-> {:pk-attr pk-attr
                                                        :pk-type (:ddb/pk-type fmeta)
                                                        :pk pk-bound}

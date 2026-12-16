@@ -19,6 +19,8 @@
     (java.math
       BigDecimal
       BigInteger)
+    (java.nio
+      ByteBuffer)
     (java.nio.charset
       StandardCharsets)
     (java.util
@@ -47,7 +49,10 @@
     (let [d (double n)]
       (when (or (Double/isNaN d) (Double/isInfinite d))
         (throw (ex-info "DynamoDB numbers must be finite" {:value n})))
-      (.toPlainString (.stripTrailingZeros (BigDecimal/valueOf d))))
+      (let [bd (if (instance? Float n)
+                 (BigDecimal. (Float/toString (float n)))
+                 (BigDecimal/valueOf d))]
+        (.toPlainString (.stripTrailingZeros bd))))
     :else (throw (ex-info "Unsupported number type for DynamoDB N" {:value n :type (type n)}))))
 
 
@@ -109,8 +114,11 @@
     (throw (ex-info "DynamoDB sets must not be empty" {:value s})))
   (cond
     (every? string? s) {"SS" (vec (sort s))}
-    (every? number? s) {"NS" (vec (sort (map number-string s)))}
-    (every? bytes? s) {"BS" (vec (sort (map b64 s)))}
+    (every? number? s) {"NS" (vec (into (sorted-set)
+                                        (map (fn [n]
+                                               (.toPlainString (.stripTrailingZeros (BigDecimal. (number-string n))))))
+                                        s))}
+    (every? bytes? s) {"BS" (vec (into (sorted-set) (map b64) s))}
     :else (throw (ex-info "DynamoDB sets must hold only strings, only numbers, or only binaries"
                           {:value s}))))
 
@@ -159,7 +167,7 @@
       "N" (parse-number x)
       "BOOL" (boolean x)
       "NULL" nil
-      "M" (into {} (map (fn [[k v]] [(keyword (if (keyword? k) (name k) k)) (decode-value v)])) x)
+      "M" (into {} (map (fn [[k v]] [(keyword (attr-name k)) (decode-value v)])) x)
       "L" (mapv decode-value x)
       "SS" (set x)
       "NS" (into #{} (map parse-number) x)
@@ -198,7 +206,7 @@
    (decode-item item nil))
   ([item {:keys [json-attr]}]
    (when (some? item)
-     (let [decoded (into {} (map (fn [[k v]] [(keyword (if (keyword? k) (name k) k)) (decode-value v)])) item)]
+     (let [decoded (into {} (map (fn [[k v]] [(keyword (attr-name k)) (decode-value v)])) item)]
        (if-let [payload (when json-attr (parse-json-object (get decoded (keyword (attr-name json-attr)))))]
          (merge payload decoded)
          decoded)))))
@@ -261,7 +269,7 @@
 
 ;; Cursors
 
-(def ^:private max-cursor-length 4096)
+(def ^:private max-cursor-length 65536)
 
 
 (defn- invalid-cursor
@@ -292,8 +300,14 @@
     (.encodeToString url-encoder (.getBytes ^String (json/write-str canonical) StandardCharsets/UTF_8))))
 
 
-(def ^:private key-av-tags
-  #{"S" "N" "B"})
+(defn canonical-key-value
+  "Normalize equivalent number and Base64 representations for key comparison.
+  Do not change the original key sent to DynamoDB."
+  [av]
+  (cond
+    (contains? av "N") {"N" (str (.stripTrailingZeros (BigDecimal. ^String (get av "N"))))}
+    (contains? av "B") {"B" (b64 (unb64 (get av "B")))}
+    :else av))
 
 
 (defn- key-av?
@@ -301,7 +315,20 @@
   (and (map? av)
        (= 1 (count av))
        (let [[tag x] (first av)]
-         (and (string? tag) (contains? key-av-tags tag) (string? x)))))
+         (and (string? x)
+              (not (empty? x))
+              (try
+                (case tag
+                  "S" true
+                  "B" (pos? (alength (unb64 x)))
+                  "N" (let [n (.stripTrailingZeros (BigDecimal. ^String x))
+                            precision (.precision n)
+                            exponent (- (dec (long precision)) (.scale n))]
+                        (or (zero? (.signum n))
+                            (and (<= precision 38) (<= -130 exponent 125))))
+                  false)
+                (catch IllegalArgumentException _ false)
+                (catch ArithmeticException _ false))))))
 
 
 (defn decode-cursor
@@ -314,7 +341,10 @@
                  (<= (count cursor) (long max-cursor-length)))
     (throw (invalid-cursor)))
   (let [m (try
-            (json/read-str (String. (.decode url-decoder ^String cursor) StandardCharsets/UTF_8))
+            (->> (.decode (.newDecoder StandardCharsets/UTF_8)
+                          (ByteBuffer/wrap (.decode url-decoder ^String cursor)))
+                 str
+                 json/read-str)
             (catch Exception _ (throw (invalid-cursor))))]
     (when-not (and (map? m)
                    (seq m)

@@ -77,11 +77,17 @@
   (or (:ddb/on-request exec-ctx) (:on-request opts)))
 
 
+(defn- capacity-hook
+  [exec-ctx opts]
+  (or (:ddb/on-consumed-capacity exec-ctx) (:on-consumed-capacity opts)))
+
+
 (defn- call!
   [exec-ctx opts c operation request deadline]
   (when-let [f (hook exec-ctx opts)]
     (f operation request))
-  (client/invoke! c operation request {:deadline-ns deadline}))
+  (client/invoke! c operation request {:deadline-ns deadline
+                                       :on-consumed-capacity (capacity-hook exec-ctx opts)}))
 
 
 (defn- run-query
@@ -99,7 +105,7 @@
                   start-key (assoc "ExclusiveStartKey" start-key))
             resp (call! exec-ctx opts c "Query" req deadline)
             items (into items (get resp "Items"))
-            lek (get resp "LastEvaluatedKey")]
+            lek (not-empty (get resp "LastEvaluatedKey"))]
         (cond
           (>= (count items) (long want)) {:items (subvec items 0 want) :full? true}
           (nil? lek) {:items items :full? false}
@@ -194,6 +200,8 @@
                                        {:projection-expression (get request "ProjectionExpression")
                                         :expression-attribute-names (get request "ExpressionAttributeNames")
                                         :consistent-read? (get request "ConsistentRead")
+                                        :return-consumed-capacity (get request "ReturnConsumedCapacity")
+                                        :on-consumed-capacity (capacity-hook exec-ctx opts)
                                         :deadline-ns deadline
                                         :on-request (when f #(f "BatchGetItem" %))}))
         by-key (into {} (map (fn [raw] [(client/key-string (select-keys raw key-attrs)) raw])) items)]
@@ -241,7 +249,7 @@
 
 (defn execute-step
   "Execute a planned `:ddb` step. `exec-ctx` carries the request ctx, the
-  adapter context (`:ddb/client`, `:ddb/on-request`), and the remaining
+  adapter context (`:ddb/client`, `:ddb/on-request`, `:ddb/on-consumed-capacity`), and the remaining
   request budget as `:timeout-ms`."
   [opts default-client exec-ctx step parent-rows]
   (if (= :ddb/empty (:step/kind step))
@@ -363,6 +371,9 @@
   - `:on-request`  optional `(fn [operation request] ...)` called before every
                    DynamoDB request (also settable per request as
                    `:ddb/on-request` in the adapter context)
+  - `:on-consumed-capacity` optional `(fn [operation capacity-map] ...)` called
+                   for each capacity map returned by DynamoDB (also settable
+                   per request as `:ddb/on-consumed-capacity`)
 
   The client can also be supplied per request as `:ddb/client` in Grafir's
   `:adapter-ctx`."

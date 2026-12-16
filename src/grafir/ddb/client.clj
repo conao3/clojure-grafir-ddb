@@ -13,6 +13,7 @@
   (:require
     [clojure.data.json :as json]
     [clojure.string :as str]
+    [grafir.ddb.codec :as codec]
     [grafir.ddb.kernel :as kernel]
     [grafir.ddb.sigv4 :as sigv4])
   (:import
@@ -85,19 +86,24 @@
             connect-timeout-ms max-unprocessed-retries]}]
    (let [region (or region (sigv4/env-region) "us-east-1")
          endpoint (or endpoint (env "DYNAMODB_ENDPOINT") (str "https://dynamodb." region ".amazonaws.com"))
-         uri (URI/create (str endpoint))
+         uri (URI/create (.toASCIIString (URI/create (str endpoint))))
+         scheme (some-> (.getScheme uri) str/lower-case)
          port (.getPort uri)
-         default-port (if (= "https" (some-> (.getScheme uri) str/lower-case)) 443 80)
+         default-port (if (= "https" scheme) 443 80)
          ;; java.net.http sends Host without a port equal to the scheme default.
          host (str (.getHost uri) (when-not (or (neg? port) (= port default-port)) (str ":" port)))
          path (let [p (.getRawPath uri)] (if (str/blank? p) "/" p))]
-     (when (str/blank? (.getHost uri))
-       (throw (ex-info "DynamoDB endpoint must be an absolute URL" {:endpoint endpoint})))
+     (when-not (and (contains? #{"http" "https"} scheme)
+                    (not (str/blank? (.getHost uri)))
+                    (nil? (.getRawUserInfo uri))
+                    (nil? (.getRawFragment uri)))
+       (throw (ex-info "DynamoDB endpoint must be an absolute HTTP(S) URL without user info or a fragment" {})))
      {:ddb/client? true
       :endpoint (str endpoint)
       :uri uri
       :host host
       :path path
+      :raw-query (.getRawQuery uri)
       :region region
       :credentials credentials
       :http-client (or http-client (build-http-client (or connect-timeout-ms 5000)))
@@ -152,7 +158,7 @@
 (defn- parse-error-body
   [^String body]
   (let [m (try (json/read-str body) (catch Exception _ nil))
-        raw-type (when (map? m) (get m "__type"))
+        raw-type (when (map? m) (or (get m "__type") (get m "code") (get m "Code")))
         error-type (when (string? raw-type)
                      (let [i (str/last-index-of raw-type "#")]
                        (if i (subs raw-type (inc (long i))) raw-type)))
@@ -162,18 +168,25 @@
 
 (defn- retryable?
   [status error-type]
-  (or (>= (long status) 500)
+  (or (= 429 status)
+      (>= (long status) 500)
       (contains? retryable-error-types error-type)))
 
 
 (defn- sleep-backoff!
   "Sleep the exponential backoff of `attempt` (with jitter) when it fits in the
   remaining budget. Returns false when the deadline leaves no room."
-  [client ^long attempt ^long deadline]
-  (let [base (* (long (:base-backoff-ms client)) (bit-shift-left 1 (min attempt 10)))
-        delay-ms (+ (quot base 2) (long (rand-int (int (max 1 (quot base 2))))))]
-    (if (< (+ delay-ms 1) (remaining-ms deadline))
-      (do (Thread/sleep delay-ms) true)
+  [client operation attempt deadline]
+  (let [base (* (max 0 (min 10000 (long (:base-backoff-ms client)))) (bit-shift-left 1 (min attempt 10)))
+        cap-ms (min base 10000)
+        delay-ms (+ (quot cap-ms 2) (long (rand-int (int (max 1 (quot cap-ms 2))))))]
+    (if (< (inc delay-ms) (remaining-ms deadline))
+      (try
+        (Thread/sleep delay-ms)
+        true
+        (catch InterruptedException e
+          (.interrupt (Thread/currentThread))
+          (throw (ddb-error operation nil "Interrupted" (.getMessage e) e))))
       false)))
 
 
@@ -188,6 +201,7 @@
                             {:grafir/error :missing-aws-credentials})))
         signed (sigv4/sign {:method "POST"
                             :path (:path client)
+                            :raw-query (:raw-query client)
                             :headers {"host" (:host client)
                                       "content-type" "application/x-amz-json-1.0"
                                       "x-amz-target" target}
@@ -208,6 +222,13 @@
      :body (str (.body resp))}))
 
 
+(defn- report-capacity!
+  [f operation response]
+  (when-let [capacity (get response "ConsumedCapacity")]
+    (doseq [entry (if (sequential? capacity) capacity [capacity])]
+      (f operation entry))))
+
+
 (defn invoke!
   "Call DynamoDB operation `operation` (such as `\"GetItem\"`) with the
   JSON-ready request map `request`, returning the parsed response map.
@@ -215,7 +236,9 @@
   `opts` takes `:timeout-ms` or an absolute `:deadline-ns`. The remaining
   budget bounds every HTTP request timeout; transient failures (HTTP 5xx,
   throttling, network errors) are retried with exponential backoff while the
-  budget lasts and at most `:max-retries` times."
+  budget lasts and at most `:max-retries` times. An optional
+  `:on-consumed-capacity` function receives `[operation capacity-map]` as
+  two arguments for each table's capacity reported by DynamoDB."
   ([client operation request]
    (invoke! client operation request nil))
   ([client operation request opts]
@@ -227,7 +250,13 @@
        (let [outcome (try
                        (let [{:keys [status body]} (send-once client target body deadline)]
                          (if (= 200 status)
-                           {:ok (if (str/blank? body) {} (json/read-str body))}
+                           (try
+                             (let [data (if (str/blank? body) {} (json/read-str body))]
+                               (when-not (map? data)
+                                 (throw (ex-info "Expected a DynamoDB response object" {})))
+                               {:ok data})
+                             (catch Exception e
+                               {:error (ddb-error operation status "InvalidResponse" (.getMessage e) e)}))
                            (let [{:keys [error-type message]} (parse-error-body body)
                                  cause (ex-info (str (or error-type "HTTP " status) ": " (or message body))
                                                 {:status status :error-type error-type :body body})]
@@ -244,11 +273,15 @@
                          {:error (ddb-error operation nil "Interrupted" (.getMessage e) e)
                           :retry? false}))]
          (cond
-           (contains? outcome :ok) (:ok outcome)
+           (contains? outcome :ok)
+           (let [response (:ok outcome)]
+             (when-let [f (:on-consumed-capacity opts)]
+               (report-capacity! f operation response))
+             response)
 
            (and (:retry? outcome)
                 (< attempt max-retries)
-                (sleep-backoff! client attempt deadline))
+                (sleep-backoff! client operation attempt deadline))
            (recur (inc attempt))
 
            :else (throw (:error outcome))))))))
@@ -305,10 +338,12 @@
 
 
 (defn key-string
-  "A canonical, collision-free string of a DynamoDB key map (JSON with sorted
-  attribute names), used to deduplicate and chunk `BatchGetItem` keys."
+  "Canonical JSON of a DynamoDB key, used to deduplicate and match BatchGetItem
+  keys even when DynamoDB returns equivalent number or Base64 spellings."
   ^String [key-map]
-  (json/write-str (into (sorted-map) key-map)))
+  (json/write-str (into (sorted-map)
+                        (map (fn [[attr av]] [attr (codec/canonical-key-value av)]))
+                        key-map)))
 
 
 (defn batch-get-item
@@ -321,15 +356,17 @@
   rather than being dropped.
 
   `opts`: `:projection-expression`, `:expression-attribute-names`,
-  `:consistent-read?`, `:timeout-ms` / `:deadline-ns`, and `:on-request` (a
+  `:consistent-read?`, `:return-consumed-capacity` (DynamoDB wire value),
+  `:on-consumed-capacity`, `:timeout-ms` / `:deadline-ns`, and `:on-request` (a
   function called with every request map sent, for tests and telemetry).
   Returns a vector of raw items."
   ([client table keys]
    (batch-get-item client table keys nil))
-  ([client table keys {:keys [projection-expression expression-attribute-names consistent-read? on-request]
+  ([client table keys {:keys [projection-expression expression-attribute-names consistent-read? on-request
+                              return-consumed-capacity on-consumed-capacity]
                        :as opts}]
    (let [deadline (deadline-ns client opts)
-         call-opts {:deadline-ns deadline}
+         call-opts {:deadline-ns deadline :on-consumed-capacity on-consumed-capacity}
          by-string (into {} (map (fn [k] [(key-string k) k])) keys)
          chunks (kernel/chunk-batch-keys (mapv key-string keys))
          table-req (fn [ks]
@@ -343,7 +380,8 @@
          (loop [pending (mapv by-string chunk)
                 round 0
                 acc acc]
-           (let [request {"RequestItems" {table (table-req pending)}}
+           (let [request (cond-> {"RequestItems" {table (table-req pending)}}
+                           return-consumed-capacity (assoc "ReturnConsumedCapacity" return-consumed-capacity))
                  _ (when on-request (on-request request))
                  resp (invoke! client "BatchGetItem" request call-opts)
                  items (get-in resp ["Responses" table])
@@ -352,7 +390,7 @@
              (cond
                (empty? unprocessed) acc
 
-               (and (< round max-rounds) (sleep-backoff! client round deadline))
+               (and (< round max-rounds) (sleep-backoff! client "BatchGetItem" round deadline))
                (recur (vec unprocessed) (inc round) acc)
 
                :else

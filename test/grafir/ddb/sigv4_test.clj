@@ -111,6 +111,15 @@
                (nth 2))))))
 
 
+(deftest canonical-request-with-an-encoded-endpoint
+  (let [request (sigv4/canonical-request {:method "POST"
+                                          :path "/proxy//skip/../ddb%20path/"
+                                          :raw-query "z=1&tag=%2F&flag&tag=a%20b"
+                                          :headers {"host" "example.com"}})]
+    (is (= ["/proxy/ddb%2520path/" "flag=&tag=%2F&tag=a%20b&z=1"]
+           (->> (:canonical-request request) str/split-lines (drop 1) (take 2))))))
+
+
 (deftest credentials-validation
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"AWS credentials"
         (sigv4/sign {:method "POST" :path "/" :headers {"host" "h"} :body ""}

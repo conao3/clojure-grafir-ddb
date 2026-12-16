@@ -120,10 +120,15 @@
 
 (defn- canonical-uri
   ^String [path]
-  (let [path (if (str/blank? path) "/" path)]
-    (->> (str/split path #"/" -1)
-         (map uri-encode)
-         (str/join "/"))))
+  (let [segments (reduce (fn [acc segment]
+                           (case segment
+                             ("" ".") acc
+                             ".." (if (seq acc) (pop acc) acc)
+                             (conj acc (uri-encode segment))))
+                         []
+                         (str/split (or path "") #"/"))]
+    (str "/" (str/join "/" segments)
+         (when (and (seq segments) (str/ends-with? path "/")) "/"))))
 
 
 (defn- canonical-query
@@ -135,6 +140,20 @@
        (sort)
        (map (fn [[k v]] (str k "=" v)))
        (str/join "&")))
+
+
+(defn- canonical-raw-query
+  "Sort URL-encoded query pairs, preserving their encoding and duplicates."
+  [raw-query]
+  (if (str/blank? raw-query)
+    ""
+    (->> (str/split raw-query #"&" -1)
+         (map (fn [pair]
+                (let [[k v] (str/split pair #"=" 2)]
+                  [k (or v "")])))
+         sort
+         (map (fn [[k v]] (str k "=" v)))
+         (str/join "&"))))
 
 
 (defn- canonical-header-value
@@ -159,15 +178,18 @@
 (defn canonical-request
   "The SigV4 canonical request string and its signed header list.
 
-  `request` is `{:method :path :query-params :headers :body}`; `:headers`
+  `request` is `{:method :path :query-params :raw-query :headers :body}`;
+  use `:raw-query` instead of `:query-params` for an already encoded URL. `:headers`
   must already contain every header to sign, including `host` and
   `x-amz-date`."
-  [{:keys [method path query-params headers body payload-hash]}]
+  [{:keys [method path query-params raw-query headers body payload-hash]}]
   (let [hdrs (canonical-headers headers)
         signed (str/join ";" (map first hdrs))]
     {:canonical-request (str (str/upper-case (name method)) "\n"
                              (canonical-uri path) "\n"
-                             (canonical-query query-params) "\n"
+                             (if (some? raw-query)
+                               (canonical-raw-query raw-query)
+                               (canonical-query query-params)) "\n"
                              (apply str (map (fn [[k v]] (str k ":" v "\n")) hdrs)) "\n"
                              signed "\n"
                              (or payload-hash (sha256-hex body)))
@@ -212,7 +234,7 @@
   `x-amz-security-token` (when the credentials carry a session token), and
   `authorization` added.
 
-  `request` is `{:method :path :query-params :headers :body}`. `:headers` must
+  `request` is `{:method :path :query-params :raw-query :headers :body}`. `:headers` must
   contain `host` (the authority exactly as it is sent, `host:port` for a
   non-default port). `opts` is
   `{:credentials {:access-key-id :secret-access-key :session-token}

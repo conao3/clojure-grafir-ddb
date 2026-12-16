@@ -81,10 +81,26 @@
 
 To execute, give the adapter a client (`(grafir-ddb/adapter {:client (grafir-ddb/make-client)})`, configured from `DYNAMODB_ENDPOINT`, `AWS_REGION`, and `AWS_*` credentials) and call `grafir/execute`.
 
+### Read consistency and capacity
+
+Set `:ddb/consistent-read? true` on a field for strongly consistent table or
+local secondary index reads. DynamoDB does not support strong consistency on
+global secondary indexes.
+
+Set `:ddb/return-consumed-capacity` on a field to `:total` or `:indexes` to
+request capacity totals or table and index details. The option is visible
+as `"ReturnConsumedCapacity"` in `grafir/explain` and is omitted by default.
+To receive the reported values, pass `:on-consumed-capacity` to
+`grafir-ddb/adapter`, or override it for one GraphQL execution with
+`:adapter-ctx {:ddb/on-consumed-capacity callback}`. The callback takes the
+DynamoDB operation name and one raw DynamoDB capacity map per table reported
+for each response, including query pages, batch chunks, and successful
+responses with unprocessed keys. This does not change GraphQL results.
+
 ## Installation (`deps.edn`)
 
 ```clojure
-{:deps {io.github.conao3/grafir     {:mvn/version "0.2.0"}
+{:deps {io.github.conao3/grafir     {:mvn/version "0.3.0"}
         io.github.conao3/grafir-ddb {:mvn/version "0.1.0"}}}
 ```
 

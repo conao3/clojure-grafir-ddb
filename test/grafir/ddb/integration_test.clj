@@ -113,14 +113,15 @@
   "Execute `query`, returning `[result requests]` where `requests` are the
   `[operation request]` pairs sent to DynamoDB."
   ([query ctx] (run query ctx nil))
-  ([query ctx {:keys [variables on-error]}]
+  ([query ctx {:keys [variables on-error on-consumed-capacity]}]
    (let [sent (atom [])
          result (grafir/execute (compiled) query
                                 {:ctx ctx
                                  :variables variables
                                  :timeout-ms 20000
                                  :on-error on-error
-                                 :adapter-ctx {:ddb/on-request (fn [op req] (swap! sent conj [op req]))}})]
+                                 :adapter-ctx {:ddb/on-request (fn [op req] (swap! sent conj [op req]))
+                                               :ddb/on-consumed-capacity on-consumed-capacity}})]
      [result @sent])))
 
 
@@ -238,6 +239,48 @@
       (is (every? #(<= % 10) (map (comp count :ids) pages)))
       (is (= (map pad4 (filter even? (range note-count))) ids) "every open note exactly once, in order")
       (is (false? (get-in (peek pages) [:page-info :hasNextPage]))))))
+
+
+(deftest ^:integration index-cursor-and-capacity-telemetry
+  (let [q "query($after: String) { orgNotesPage(first: 2, after: $after) {
+             edges { node { id } } pageInfo { endCursor hasNextPage } } }"
+        capacity (atom [])
+        on-capacity (fn [op entry] (swap! capacity conj [op entry]))
+        [res sent] (run q member {:on-consumed-capacity on-capacity})
+        nodes (fn [result] (mapv #(get-in % [:node :id]) (get-in result [:data :orgNotesPage :edges])))
+        cursor (get-in res [:data :orgNotesPage :pageInfo :endCursor])
+        key (codec/decode-cursor cursor)
+        [next-res next-sent] (run q member {:variables {:after cursor}})]
+    (is (= ["0000" "0001"] (nodes res)))
+    (is (true? (get-in res [:data :orgNotesPage :pageInfo :hasNextPage])))
+    (is (= ["0002" "0003"] (nodes next-res)))
+    (is (= #{"pk" "sk" "gsi1pk" "gsi1sk"} (set (keys key))))
+    (is (= key (get (second (first next-sent)) "ExclusiveStartKey")))
+    (is (= "INDEXES" (get (second (first sent)) "ReturnConsumedCapacity")))
+    (is (= [["Query" fx/table]]
+           (mapv (fn [[op entry]] [op (get entry "TableName")]) @capacity)))
+    (testing "an index cursor missing part of the base table key fails before I/O"
+      (let [[res sent] (run q member {:variables {:after (codec/encode-cursor (dissoc key "sk"))}})]
+        (is (= "BAD_USER_INPUT" (get-in res [:errors 0 :extensions :code])))
+        (is (empty? sent))))))
+
+
+(deftest ^:integration attribute-value-round-trip
+  (let [key {:pk "CODEC#test" :sk "META"}
+        binary (.getBytes "data" "UTF-8")
+        payload {:nested {:ns/value [nil false 2.50M]}
+                 :tags #{"a" "b"}
+                 :numbers #{1 1.0 2.5M}
+                 :blob binary
+                 :blobs #{binary (.getBytes "data" "UTF-8")}}
+        _ (put! (merge key payload))
+        raw (get (client/get-item (ddb) {"TableName" fx/table "Key" (codec/encode-item key)}) "Item")
+        item (codec/decode-item raw)]
+    (is (= (merge key (select-keys payload [:nested :tags]))
+           (select-keys item [:pk :sk :nested :tags])))
+    (is (= #{1 2.5M} (:numbers item)))
+    (is (= (vec binary) (vec (:blob item))))
+    (is (= [(vec binary)] (mapv vec (:blobs item))))))
 
 
 (deftest ^:integration mutation-then-ddb-selection

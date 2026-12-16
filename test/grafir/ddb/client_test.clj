@@ -73,11 +73,22 @@
                                   (case (long n)
                                     0 [400 {"__type" "com.amazonaws.dynamodb.v20120810#ThrottlingException"
                                             "message" "slow down"}]
-                                    1 [503 {}]
+                                    1 [400 {"code" "ProvisionedThroughputExceededException"}]
+                                    2 [429 {}]
+                                    3 [503 {}]
                                     [200 {"Items" []}]))
-                     #(client/query % {"TableName" "t"}))]
+                     #(client/query (assoc % :max-retries 4) {"TableName" "t"}))]
     (is (= {"Items" []} res))
-    (is (= 3 (count reqs)))))
+    (is (= 5 (count reqs)))))
+
+
+(deftest malformed-success-response-is-masked
+  (let [[e reqs] (with-server (fn [_ _] [200 ["not" "an" "object"]])
+                   #(client/query % {"TableName" "t"}))]
+    (is (= 1 (count reqs)))
+    (is (= "Database query failed" (ex-message e)))
+    (is (= "InvalidResponse" (:error-type (ex-data e))))
+    (is (= "Expected a DynamoDB response object" (ex-message (ex-cause e))))))
 
 
 (deftest errors-are-masked-with-their-cause
@@ -144,6 +155,36 @@
     (let [[items reqs] (with-server (fn [_ _] [200 {}]) #(client/batch-get-item % "t" []))]
       (is (= [] items))
       (is (empty? reqs)))))
+
+
+(deftest batch-keys-use-dynamodb-value-equality
+  (let [k {"pk" {"N" "10.0"} "sk" {"B" "eA=="}}
+        other-spelling {"pk" {"N" "1E+1"} "sk" {"B" "eA"}}
+        [items requests] (with-server
+                           (fn [_ _] [200 {"Responses" {"t" [k]}}])
+                           #(client/batch-get-item % "t" [k other-spelling]))]
+    (is (= (client/key-string k) (client/key-string other-spelling)))
+    (is (= 1 (count (get-in requests [0 :body "RequestItems" "t" "Keys"]))))
+    (is (= [k] items))))
+
+
+(deftest batch-capacity-includes-unprocessed-key-retries
+  (let [key (key-of 1)
+        reported (atom [])
+        capacity {"TableName" "t" "CapacityUnits" 0.5}
+        [items requests] (with-server
+                           (fn [_ n]
+                             [200 (assoc (if (zero? (long n))
+                                           {"UnprocessedKeys" {"t" {"Keys" [key]}}}
+                                           {"Responses" {"t" [key]}})
+                                         "ConsumedCapacity" [capacity])])
+                           #(client/batch-get-item % "t" [key]
+                                                   {:return-consumed-capacity "TOTAL"
+                                                    :on-consumed-capacity (fn [op value]
+                                                                            (swap! reported conj [op value]))}))]
+    (is (= [key] items))
+    (is (= ["TOTAL" "TOTAL"] (mapv #(get-in % [:body "ReturnConsumedCapacity"]) requests)))
+    (is (= [["BatchGetItem" capacity] ["BatchGetItem" capacity]] @reported))))
 
 
 (deftest closing-peer-connections-are-retried

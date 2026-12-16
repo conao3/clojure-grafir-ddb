@@ -126,6 +126,19 @@
                            :ddb/sk [:begins-with "NOTE#"]
                            :ddb/args {:status :=}
                            :ddb/row-authz [:in :org_id :ctx/org-ids]}
+                :orgNotesPage {:type [:non-null :NoteConnection]
+                               :auth [:authenticated]
+                               :args {:first {:type :Int}
+                                      :after {:type :String}}
+                               :adapter :ddb
+                               :ddb/index "gsi1"
+                               :ddb/table-key-attrs [:pk :sk]
+                               :ddb/pk-attr :gsi1pk
+                               :ddb/sk-attr :gsi1sk
+                               :ddb/pk "ORG#shared"
+                               :ddb/sk [:begins-with "NOTE#"]
+                               :ddb/connection? true
+                               :ddb/return-consumed-capacity :indexes}
                 :notesByOwner {:type [:list :Note]
                                :auth [:authenticated]
                                :args {:email {:type [:non-null :String]}}

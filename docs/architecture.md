@@ -101,20 +101,21 @@ Step kinds: `:ddb/get-item`, `:ddb/query`, `:ddb/batch-get`, `:ddb/child-query`,
 
 `validate-plan-field` rejects, unless the masked field's rule folds statically to `:allow`: filter arguments and filter `:ddb/args` over `:on-deny :mask` fields, sort key conditions driven by arguments over masked sort keys, and connections whose cursor attributes include masked fields (`:masked-column-in-filter` / `:masked-column-in-cursor`, which Grafir reports publicly). Filters and row authorization over `:ddb/json?` fields are rejected, because DynamoDB cannot evaluate them.
 
-Cursors are URL-safe Base64 JSON `ExclusiveStartKey` maps (`codec/encode-cursor`). A malformed cursor, or one whose attributes or partition key differ from the bound key, is a public `BAD_USER_INPUT` error.
+Cursors are URL-safe Base64 JSON `ExclusiveStartKey` maps (`codec/encode-cursor`). A malformed cursor, or one whose attributes or partition key differ from the bound key, is a public `BAD_USER_INPUT` error. For index connections, declare `:ddb/table-key-attrs` for the base table keys when they differ from the defaults. Explicitly declared base table key attributes must all be present in the cursor.
 
 ## Execution (`grafir.ddb.adapter`)
 
 - `GetItem` and `Query` send `:ddb/request` unchanged. `Query` reads pages until it holds the wanted items (`limit`, plus one for connections), the partition ends, or the page budget is spent (`:ddb/max-pages` with a filter). Connections answer `hasNextPage` from the extra item, or from a `LastEvaluatedKey` left when the budget ran out (then `endCursor` resumes from that key).
 - `BatchGetItem` computes each parent's key from `:ddb/key-template` (fail closed per parent) and calls `client/batch-get-item`, which deduplicates and chunks keys with `kernel/chunk-batch-keys` and retries `UnprocessedKeys` with bounded backoff under the request deadline.
 - Child queries run one `Query` per distinct parent key value.
+- Field-level `:ddb/return-consumed-capacity` accepts `:none`, `:total`, or `:indexes`; when declared, the plan includes the corresponding `ReturnConsumedCapacity` wire value. The adapter's `:on-consumed-capacity` callback receives an operation name and a capacity map for each reported table in every successful response. `:ddb/on-consumed-capacity` in `:adapter-ctx` overrides the adapter callback. Capacity is not part of GraphQL data.
 - Rows are decoded (`codec/decode-item`), merged with selected JSON payload fields (top-level attributes win), given their `:ddb/attr` aliases, aligned with GraphQL scalars (`codec/align-scalar`), and dropped when the residual row predicate is false (`grafir.auth/eval-record`).
 - `read-field-value` reads by field name and then by `:ddb/attr`, so resolver results (such as a mutation returning the item it wrote) need no decoding step.
 - `wrap-operation` resolves the client once per operation. The client comes from `:ddb/client` in Grafir's `:adapter-ctx`, the adapter's `:client`, or a lazily made environment client (never created by `explain`).
 
 ## Transport (`grafir.ddb.client`, `grafir.ddb.sigv4`)
 
-Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optional `x-amz-security-token`, `x-amz-target`) over an HTTP/1.1 `java.net.http.HttpClient`. The remaining request budget (`:timeout-ms` from Grafir) is the `HttpRequest` timeout of every attempt. HTTP 5xx, throttling, and connection-level `IOException`s (including a pooled keep-alive connection the peer closed) are retried with exponential backoff while the budget lasts; timeouts are not retried. Failures throw `ex-info "Database query failed"` with `{:grafir/error :ddb-error :grafir/error-kind :database :operation :status :error-type}` and the original error as cause; they are never public, so clients see `Internal server error` and `:on-error` sees the cause.
+Requests are SigV4-signed `POST`s (`content-type`, `host`, `x-amz-date`, optional `x-amz-security-token`, `x-amz-target`) over an HTTP/1.1 `java.net.http.HttpClient`. The remaining request budget (`:timeout-ms` from Grafir) is the `HttpRequest` timeout of every attempt. HTTP 5xx, HTTP 429, modeled throttling errors, and connection-level `IOException`s (including a pooled keep-alive connection the peer closed) are retried with exponential backoff while the budget lasts; timeouts are not retried. Failures throw `ex-info "Database query failed"` with `{:grafir/error :ddb-error :grafir/error-kind :database :operation :status :error-type}` and the original error as cause; they are never public, so clients see `Internal server error` and `:on-error` sees the cause.
 
 ## AWS Lambda (`grafir.ddb.lambda`)
 
