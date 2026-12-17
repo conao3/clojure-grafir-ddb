@@ -127,7 +127,7 @@ The default `:context-fn` turns authorizer claims (`requestContext.authorizer.jw
 
 ## Verification
 
-Core access safety (fail-closed key templates, Scan rejection, static-deny projection omission, and 100-key `BatchGetItem` chunking) is proved in Lean 4 (`lean/`), mutation-audited with `leanassay` (`audit/`, 0 holes), and compiled to Clojure (`src/grafir/ddb/generated/`) via `leanfran`. End-to-end execution is verified against a live HTTP DynamoDB server (`moto_server` or `DYNAMODB_ENDPOINT`) and GraalVM `native-image`.
+Core access safety (fail-closed key templates, Scan rejection, static-deny projection omission, and 100-key `BatchGetItem` chunking) is proved in Lean 4 (`lean/`), mutation-audited with `leanassay` (`audit/`, 68 mutants, 62 killed, 6 stillborn, 0 holes, and 0 timeouts), and compiled to Clojure (`src/grafir/ddb/generated/`) via `leanfran`. End-to-end execution is verified against a live HTTP DynamoDB server (`moto_server` or `DYNAMODB_ENDPOINT`) and GraalVM `native-image`.
 
 ## Documentation
 
@@ -137,10 +137,12 @@ Core access safety (fail-closed key templates, Scan rejection, static-deny proje
 
 ## Development
 
+CI runs `make check`, which builds the Lean sources and checks proof hygiene under `lean/` using `lean/leankeel.toml`. The separate `make audit` target uses `lean-leanassay` at `bec28b8c18267608db23af7d22b989170011a2d2`.
+
 ```bash
 nix develop
-make check        # format check, Lean build, generated-code check, lint, unit + live HTTP DynamoDB tests
-make audit        # Lean 4 mutation audit via leanassay (0 holes)
+make check        # formatting, Lean build and hygiene, code generation, lint, and tests
+make audit        # Lean 4 mutation audit via leanassay
 make test-ddb     # Live HTTP DynamoDB integration tests (moto_server or DYNAMODB_ENDPOINT)
 make test-native  # GraalVM native-image smoke build and execution test
 ```

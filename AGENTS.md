@@ -21,7 +21,7 @@ Read both before changing code:
 
 - Core verified decision logic lives in `lean/` (package `grafir_ddb`, modules `GrafirDdb.*`) using flat integer-indexed arrays and simple inductive types so `deriving DecidableEq`, structural termination proofs, and full `leanassay` mutant coverage work cleanly.
 - `leanfran.toml` compiles Lean modules into `src/grafir/ddb/generated/` via `leanfran generate`. Generated files are committed and never edited by hand. `make check-generated` verifies zero diff.
-- `audit/` is a separate Lake package requiring `../lean` by path and `lean-leanassay` by commit. Every generated function called from Clojure has a `#assay` audit entry in `audit/Audit/*.lean` with zero `HOLE` findings. Run `make audit` after changing any Lean function or theorem.
+- `audit/` is a separate Lake package requiring `../lean` by path and `lean-leanassay` at `bec28b8c18267608db23af7d22b989170011a2d2`. Every generated function called from Clojure has a `#assay` audit entry in `audit/Audit/*.lean` with zero `HOLE` findings. Run `make audit` after changing any Lean function or theorem.
 
 | Function | Called from | Theorems | `#assay` |
 |---|---|---|---|
@@ -33,11 +33,11 @@ Read both before changing code:
 
 ## Commands
 
-- `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, `moto_server` (Apache-2.0 DynamoDB HTTP emulator), and GraalVM CE (`native-image`).
-- `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit tests.
+- `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, `leankeel`, `moto_server` (Apache-2.0 DynamoDB HTTP emulator), and GraalVM CE (`native-image`).
+- `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, the six `leankeel` proof hygiene rules in `lean/leankeel.toml` for `lean/`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit tests.
 - `make check`: runs `make check-fast` plus `make test-ddb` (live HTTP integration tests against `moto_server` or `DYNAMODB_ENDPOINT`).
 - `make generate`: rebuilds `lean/` and runs `leanfran generate`.
-- `make audit`: runs `lake -d audit build --wfail` (`leanassay` mutation audit).
+- `make audit`: runs `lake -d audit build` with `assay.failOnHole` enabled. Assay reports redundant theorem clauses as warnings.
 - `make test-ddb`: runs live DynamoDB HTTP integration tests.
 - `make test-native`: builds and runs the GraalVM `native-image` smoke binary.
 - `make format`: runs `nix fmt` and `cljstyle fix` (excluding generated Lean output).

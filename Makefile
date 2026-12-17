@@ -5,6 +5,7 @@ GENERATED := src/grafir/ddb/generated
 check-fast:
 	nix fmt -- --ci
 	lake -d lean build --wfail
+	leankeel --output text source check-source --config lean/leankeel.toml --paths lean
 	$(MAKE) check-generated
 	$(MAKE) check-lint
 	$(MAKE) check-clj

@@ -8,6 +8,11 @@
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    leankeel = {
+      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.leanfran.follows = "leanfran";
+    };
     leanfran = {
       url = "github:conao3/lean-leanfran/d17d715e1b67b44e59b8bcac642c65cb66573a4f";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -52,6 +57,7 @@
               pkgs.cljstyle
               pkgs.lean4
               leanfran
+              inputs.leankeel.packages.${system}.default
               motoEnv
               pkgs.graalvmPackages.graalvm-ce
               pkgs.gnumake
