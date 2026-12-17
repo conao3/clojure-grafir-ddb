@@ -101,7 +101,7 @@ responses with unprocessed keys. This does not change GraphQL results.
 
 ```clojure
 {:deps {io.github.conao3/grafir     {:mvn/version "0.3.0"}
-        io.github.conao3/grafir-ddb {:mvn/version "0.1.0"}}}
+        io.github.conao3/grafir-ddb {:mvn/version "0.1.1"}}}
 ```
 
 ## AWS Lambda and GraalVM `native-image`
