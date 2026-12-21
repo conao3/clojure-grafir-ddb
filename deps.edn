@@ -1,8 +1,8 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.8"}
         org.clojure/data.json {:mvn/version "2.5.2"}
-        io.github.conao3/grafir {:mvn/version "0.3.0"}
-        io.github.conao3/leanfran {:mvn/version "0.17.0"}}
+        io.github.conao3/grafir {:mvn/version "0.3.1"}
+        io.github.conao3/leanfran {:mvn/version "0.22.0"}}
  :aliases
  {:test {:extra-paths ["test"]
          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
