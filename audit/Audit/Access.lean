@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import GrafirDdb.Access
 
 open Plausible GrafirDdb.Access

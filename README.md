@@ -137,7 +137,7 @@ Core access safety (fail-closed key templates, Scan rejection, static-deny proje
 
 ## Development
 
-CI runs `make check`, which builds the Lean sources and checks proof hygiene under `lean/` using `lean/leankeel.toml`. The separate `make audit` target uses `lean-leanassay` at `bec28b8c18267608db23af7d22b989170011a2d2`.
+CI runs `make check`, which builds the Lean sources and checks proof hygiene under `lean/` using `lean/leankeel.toml`. The separate `make audit` target uses `lean-leanassay` at `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`.
 
 ```bash
 nix develop
