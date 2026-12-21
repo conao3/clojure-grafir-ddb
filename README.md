@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="grafir-ddb: Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir" width="880">
+  <img src="docs/assets/banner.png" alt="grafir-ddb: Inspectable DynamoDB adapter and AWS Lambda runtime helper for grafir" width="880">
 </p>
 
-<p align="center"><strong>Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir</strong></p>
+<p align="center"><strong>Inspectable DynamoDB adapter and AWS Lambda runtime helper for grafir</strong></p>
 
 <p align="center">
   <a href="https://clojars.org/io.github.conao3/grafir-ddb"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir-ddb.svg" alt="Clojars"></a>
@@ -26,9 +26,9 @@
 
 # grafir-ddb
 
-`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source Amazon DynamoDB adapter and AWS Lambda (`provided.al2023`) runtime helper for [Grafir](https://github.com/conao3/clojure-grafir). It compiles GraphQL operations into inspectable DynamoDB request plans (`GetItem`, `Query`, `BatchGetItem`) before any network I/O, enforces Single-Table tenant key binding and projection minimization through a Lean 4 verified kernel, and talks to DynamoDB using only JDK `java.net.http.HttpClient` and SigV4 with zero AWS Java SDK v2 dependencies.
+`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source Amazon DynamoDB adapter and AWS Lambda (`provided.al2023`) runtime helper for [grafir](https://github.com/conao3/clojure-grafir). It compiles GraphQL operations into inspectable DynamoDB request plans (`GetItem`, `Query`, `BatchGetItem`) before any network I/O, enforces Single-Table tenant key binding and projection minimization through a Lean 4 verified kernel, and talks to DynamoDB using only JDK `java.net.http.HttpClient` and SigV4 with zero AWS Java SDK v2 dependencies.
 
-**Name Origin:** `grafir-ddb` pairs **Grafir** (the inspectable Plan-IR GraphQL engine) with **DDB** (Amazon DynamoDB).
+**Name Origin:** `grafir-ddb` pairs **grafir** (the inspectable Plan-IR GraphQL engine) with **DDB** (Amazon DynamoDB).
 
 **Primary Use Case:** A JVM Clojure or GraalVM `native-image` AWS Lambda engineer inspects every DynamoDB `GetItem`, `Query`, and `BatchGetItem` request, tenant partition key binding, `ProjectionExpression`, and `FilterExpression` as plain EDN before touching AWS, catching unintended `Scan`s and cross-tenant key leaks in millisecond unit tests.
 
