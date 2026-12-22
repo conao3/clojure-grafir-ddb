@@ -402,7 +402,9 @@
         list? (schema/list-type? field-type)
         connection? (:ddb/connection? field-def)
         _ (when (and (some? connection?) (not (boolean? connection?)))
-            (throw (schema-error (str ":ddb/connection? on " where " must be a boolean") {})))
+            (throw (schema-error (str ":ddb/connection? on " where " must be a boolean")
+                                 {:grafir/error :invalid-connection-type
+                                  :ddb/connection? connection?})))
         _ (when (and connection? list?)
             (throw (schema-error (str ":ddb/connection? field " where " must return a connection object, not a list")
                                  {:grafir/error :invalid-connection-type})))
@@ -437,9 +439,15 @@
                                         " as a key argument, but no key template uses :arg/" (name ak))
                                    {:grafir/error :unmapped-ddb-arg :arg ak}))))
         _ (when (and (seq (filter #(= :filter (:kind %)) (vals ddb-args))) (not= :query op))
-            (throw (schema-error (str "Filter arguments on " where " need a :query field") {})))
+            (throw (schema-error (str "Filter arguments on " where " need a :query field")
+                                 {:grafir/error :invalid-ddb-filter
+                                  :op op
+                                  :args (vec (keep (fn [[ak spec]] (when (= :filter (:kind spec)) ak)) ddb-args))})))
         _ (when (and filters (not= :query op))
-            (throw (schema-error (str ":ddb/filters on " where " need a :query field") {})))
+            (throw (schema-error (str ":ddb/filters on " where " need a :query field")
+                                 {:grafir/error :invalid-ddb-filter
+                                  :op op
+                                  :filters (vec (keys filters))})))
         row-authz (:ddb/row-authz field-def)
         _ (when (some? row-authz) (validate-row-authz! row-authz policies where))
         authz-args (rule-arg-refs (when (some? row-authz) (auth/resolve-rule row-authz policies)))
@@ -447,6 +455,14 @@
             (when-not (contains? field-args ak)
               (throw (schema-error (str ":ddb/row-authz on " where " references undeclared argument " (name ak))
                                    {:grafir/error :unknown-ddb-arg :arg ak}))))
+        _ (doseq [ak (sort-by name (distinct (concat template-args (keys ddb-args) authz-args)))]
+            (when (contains? reserved-args ak)
+              (throw (schema-error (str "Reserved planner argument " (name ak) " on " where
+                                        " cannot be mapped by :ddb/pk, :ddb/sk, :ddb/args, or :ddb/row-authz")
+                                   {:grafir/error :reserved-ddb-arg
+                                    :type type-name
+                                    :field field-name
+                                    :arg ak}))))
         applicable (cond-> (into (into template-args authz-args) (keys ddb-args))
                      filters (conj :filter)
                      connection? (conj :cursor :after)
@@ -463,10 +479,14 @@
                     (positive-int! (:ddb/page-size field-def) :ddb/page-size where))
         capacity-mode (:ddb/return-consumed-capacity field-def)
         _ (when (and (some? capacity-mode) (not (contains? #{:none :total :indexes} capacity-mode)))
-            (throw (schema-error (str ":ddb/return-consumed-capacity on " where " must be :none, :total, or :indexes") {})))
+            (throw (schema-error (str ":ddb/return-consumed-capacity on " where " must be :none, :total, or :indexes")
+                                 {:grafir/error :invalid-ddb-capacity-mode
+                                  :ddb/return-consumed-capacity capacity-mode})))
         scan-forward (:ddb/scan-forward field-def)
         _ (when (and (some? scan-forward) (not (boolean? scan-forward)))
-            (throw (schema-error (str ":ddb/scan-forward on " where " must be a boolean") {})))
+            (throw (schema-error (str ":ddb/scan-forward on " where " must be a boolean")
+                                 {:grafir/error :invalid-ddb-scan-forward
+                                  :ddb/scan-forward scan-forward})))
         key-type! (fn [k]
                     (let [t (get field-def k :S)]
                       (when-not (contains? #{:S :N} t)
@@ -517,7 +537,9 @@
                      (contains? field-def :ddb/attr) (assoc :ddb/attr (valid-attr! (:ddb/attr field-def) where))
                      (true? (:ddb/json? field-def)) (assoc :ddb/json? true))]
     (when (and (contains? field-def :ddb/json?) (not (boolean? (:ddb/json? field-def))))
-      (throw (schema-error (str ":ddb/json? on " where " must be a boolean") {})))
+      (throw (schema-error (str ":ddb/json? on " where " must be a boolean")
+                           {:grafir/error :invalid-ddb-json-attr
+                            :ddb/json? (:ddb/json? field-def)})))
     (cond
       (access-field? field-def)
       (merge value-meta (compile-access-meta type-name field-name field-def schema-opts))
@@ -664,20 +686,26 @@
 
 
 (defn- masked-not-allowed
-  "Fields of `type-def` that are `:on-deny :mask` and whose rule does not fold
-  statically to `:allow` for `ctx`."
-  [type-def extra ctx policies]
-  (let [fields (:fields type-def)]
-    (into #{}
-          (filter (fn [fk]
-                    (let [fdef (get fields fk)
-                          rule (:auth fdef)]
-                      (not (and (some? fdef)
-                                (or (nil? rule)
-                                    (= :allow (auth/simplify-rule rule ctx policies nil))))))))
-          (into (set extra)
-                (keep (fn [[fk fdef]] (when (= :mask (:on-deny fdef)) fk)))
-                fields))))
+  "Fields of `type-def` that are `:on-deny :mask` (or, when
+  `include-guarded?` is true, carry any `:auth` rule) and whose rule does not
+  fold statically to `:allow` for `ctx`."
+  ([type-def extra ctx policies]
+   (masked-not-allowed type-def extra ctx policies false))
+  ([type-def extra ctx policies include-guarded?]
+   (let [fields (:fields type-def)]
+     (into #{}
+           (filter (fn [fk]
+                     (let [fdef (get fields fk)
+                           rule (:auth fdef)]
+                       (not (and (some? fdef)
+                                 (or (nil? rule)
+                                     (= :allow (auth/simplify-rule rule ctx policies nil))))))))
+           (into (set extra)
+                 (keep (fn [[fk fdef]]
+                         (when (or (= :mask (:on-deny fdef))
+                                   (and include-guarded? (some? (:auth fdef))))
+                           fk)))
+                 fields)))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -839,11 +867,17 @@
   ::never)
 
 
+(defn- arg-operand?
+  [x]
+  (or (and (keyword? x) (= "arg" (namespace x)))
+      (and (vector? x) (= 2 (count x)) (= :arg (first x)))))
+
+
 (defn- compile-rule
   "Compile a residual `grafir.auth` predicate into a filter condition string,
   nil when it always holds, or `::never` when it can never hold. `attr-of`
   maps record fields to attribute names."
-  [reg rule ctx args attr-of key-attrs where]
+  [reg rule ctx args attr-of key-attrs max-in where]
   (let [alias-of (fn [f]
                    (let [a (attr-of f)]
                      (when (contains? key-attrs a)
@@ -851,7 +885,7 @@
                                                  ", which a Query FilterExpression cannot reference")
                                             {:grafir/error :ddb-key-attr-in-filter})))
                      (name-alias! reg a)))
-        sub (fn [r] (compile-rule reg r ctx args attr-of key-attrs where))
+        sub (fn [r] (compile-rule reg r ctx args attr-of key-attrs max-in where))
         [op & rargs] rule]
     (case op
       :self (let [uid (auth/ctx-user-id ctx)]
@@ -871,9 +905,18 @@
               (and (record-operand? l) (not (record-operand? r)))
               (let [coll (static-operand-value ctx args r)
                     vs (cond (set? coll) (sort-by str coll) (sequential? coll) (vec coll) :else nil)]
-                (if (empty? vs)
-                  never
-                  (in-expr reg (alias-of l) vs)))
+                (cond
+                  (empty? vs) never
+                  (> (count vs) (long max-in))
+                  (let [msg (str "Row authorization :in on " where " exceeds the maximum of " max-in " values")]
+                    (if (arg-operand? r)
+                      (throw (public-input-error msg {:grafir/error :invalid-filter
+                                                      :count (count vs)
+                                                      :max-in-values max-in}))
+                      (throw (ex-info msg {:grafir/error :ddb-max-in-exceeded
+                                           :count (count vs)
+                                           :max-in-values max-in}))))
+                  :else (in-expr reg (alias-of l) vs)))
 
               (and (record-operand? r) (not (record-operand? l)))
               (let [v (static-operand-value ctx args l)]
@@ -955,13 +998,12 @@
         declared (if connection?
                    (min field-max (long (or (get-in target-type-def [:fields :edges :max]) field-max)))
                    field-max)
-        arg-limit (or (:limit args) (:first args))]
+        arg-limit (if (some? (:limit args)) (:limit args) (:first args))]
     (cond
       (not (or list? connection?)) 1
+      (nil? arg-limit) declared
       (and (integer? arg-limit) (pos? (long arg-limit))) (min declared (long arg-limit))
-      (and (integer? arg-limit) (not (pos? (long arg-limit))))
-      (throw (public-input-error "limit must be a positive integer" {:grafir/error :invalid-limit}))
-      :else declared)))
+      :else (throw (public-input-error "limit must be a positive integer" {:grafir/error :invalid-limit})))))
 
 
 (defn- scan-forward
@@ -994,16 +1036,19 @@
   [cursor-key {:keys [cursor-attrs required-cursor-attrs pk-attr pk-tag sk-attr sk-tag pk-av]}]
   (let [tag-of (fn [a] (some-> (get cursor-key a) keys first))
         attrs (set (keys cursor-key))]
-    (when-not (and (= pk-tag (tag-of pk-attr))
-                   (or (nil? sk-attr) (= sk-tag (tag-of sk-attr)))
-                   (every? attrs required-cursor-attrs)
-                   (every? (set cursor-attrs) attrs)
-                   (or (nil? pk-av)
-                       (= (codec/canonical-key-value pk-av)
-                          (codec/canonical-key-value (get cursor-key pk-attr)))))
+    (when-let [reason (cond
+                        (not (every? (set cursor-attrs) attrs)) :unexpected-attr
+                        (not (every? attrs required-cursor-attrs)) :missing-required-attr
+                        (not (and (= pk-tag (tag-of pk-attr))
+                                  (or (nil? sk-attr) (= sk-tag (tag-of sk-attr))))) :key-type-mismatch
+                        (and (some? pk-av)
+                             (not= (codec/canonical-key-value pk-av)
+                                   (codec/canonical-key-value (get cursor-key pk-attr)))) :pk-mismatch
+                        :else nil)]
       (throw (ex-info "Invalid pagination cursor"
                       {:grafir/public? true
                        :grafir/error :invalid-cursor
+                       :ddb/cursor-reason reason
                        :extensions {:code "BAD_USER_INPUT"}})))))
 
 
@@ -1149,11 +1194,11 @@
                                    (mapv sk-av-of sk-values)
                                    (vec (map-indexed (fn [i _] {:ddb/parent-key [:sk i]}) sk-bound)))))
             projection (str/join ", " (map #(name-alias! reg %) proj-names))
-            filter-key-attrs (set (concat key-attrs (when index table-keys)))
+            filter-key-attrs (set key-attrs)
             max-in (:ddb/max-in-values fmeta)
             filter-expr (when query?
                           (let [rule-expr (when residual
-                                            (compile-rule reg residual ctx args attr-of (set key-attrs) where))]
+                                            (compile-rule reg residual ctx args attr-of filter-key-attrs max-in where))]
                             (if (= never rule-expr)
                               never
                               (expr-and (concat (compile-filter-arg reg (:ddb/filters fmeta) (:filter args)
@@ -1257,9 +1302,10 @@
 
 (defn validate-plan-field
   "`DataSourceAdapter/validate-plan-field`: reject filter arguments, filter
-  `:ddb/args`, sort key conditions driven by arguments, and connection
-  cursors over `:on-deny :mask` fields whose rule does not fold statically to
-  `:allow` for the request context, so masked values cannot be inferred.
+  `:ddb/args`, and partition or sort key conditions over `:on-deny :mask`
+  fields whose rule does not fold statically to `:allow` for the request
+  context, plus connection cursors over any guarded (`:auth`) field not
+  statically `:allow`, so unauthorized values cannot be inferred or exposed.
   Also rejects filters over `:ddb/json?` payload fields."
   [field-ir args auth-meta]
   (let [{:keys [ctx policies all-types masked-fields]} auth-meta
@@ -1298,12 +1344,16 @@
               sk (:ddb/sk fmeta)
               sk-attr (or (:ddb/sk-attr fmeta) (when-not index (:ddb/sk-attr tmeta)) (when sk "sk"))
               pk-attr (or (:ddb/pk-attr fmeta) (:ddb/pk-attr tmeta) "pk")]
-          (when (and sk (some :arg (sk-parts sk)) (hit? blocked [sk-attr (keyword sk-attr)]))
+          (when (hit? blocked [pk-attr (keyword pk-attr)])
+            (throw (masked-error :masked-column-in-filter pk-attr)))
+          (when (and sk (hit? blocked [sk-attr (keyword sk-attr)]))
             (throw (masked-error :masked-column-in-filter sk-attr)))
           (when connection?
-            (let [table-keys (or (:ddb/table-key-attrs fmeta) (:ddb/table-key-attrs tmeta)
+            (let [cursor-fields (masked-not-allowed node-def nil ctx policies true)
+                  cursor-blocked (into cursor-fields (map #(field-attr node-def %)) cursor-fields)
+                  table-keys (or (:ddb/table-key-attrs fmeta) (:ddb/table-key-attrs tmeta)
                                  [(or (:ddb/pk-attr tmeta) "pk") (or (:ddb/sk-attr tmeta) "sk")])
                   cursor-attrs (concat [pk-attr sk-attr] (when index table-keys))]
-              (when-let [a (some #(when (and % (contains? blocked %)) %) cursor-attrs)]
+              (when-let [a (some #(when (and % (hit? cursor-blocked [% (keyword %)])) %) cursor-attrs)]
                 (throw (masked-error :masked-column-in-cursor a))))))
         :ok))))
