@@ -104,7 +104,11 @@
   out before `want` items were found."
   [exec-ctx opts c request want max-pages deadline]
   (let [filtered? (contains? request "FilterExpression")
-        page-cap (long (if filtered? max-pages (inc (long want))))]
+        req-limit (long (or (get request "Limit") want))
+        unfiltered-cap (max (long max-pages)
+                            (+ 2 (long (Math/ceil (/ (double want)
+                                                     (double (max 1 req-limit)))))))
+        page-cap (long (if filtered? max-pages unfiltered-cap))]
     (loop [page 0
            items []
            start-key (get request "ExclusiveStartKey")]
@@ -161,7 +165,7 @@
         {:edges edges
          :pageInfo {:hasNextPage (or (and full? (> want limit)) (some? resume-key))
                     :hasPreviousPage (boolean (get-in step [:ddb/connection :has-previous?]))
-                    :startCursor (when (seq kept) (cursor-of step (first kept)))
+                    :startCursor (:cursor (first edges))
                     :endCursor end-cursor}})
 
       (= :many (:ddb/cardinality step))
@@ -389,5 +393,15 @@
   ([opts]
    (let [opts (or opts {})]
      (when (and (some? (:client opts)) (not (client/client? (:client opts))))
-       (throw (ex-info ":client must be made by grafir.ddb.client/make-client" {})))
+       (throw (ex-info ":client must be made by grafir.ddb.client/make-client"
+                       {:grafir/error :invalid-ddb-adapter-opts
+                        :client (:client opts)})))
+     (when (and (some? (:on-request opts)) (not (ifn? (:on-request opts))))
+       (throw (ex-info ":on-request must be a function"
+                       {:grafir/error :invalid-ddb-adapter-opts
+                        :on-request (:on-request opts)})))
+     (when (and (some? (:on-consumed-capacity opts)) (not (ifn? (:on-consumed-capacity opts))))
+       (throw (ex-info ":on-consumed-capacity must be a function"
+                       {:grafir/error :invalid-ddb-adapter-opts
+                        :on-consumed-capacity (:on-consumed-capacity opts)})))
      (->DdbAdapter opts (delay (client/make-client (:client-opts opts)))))))

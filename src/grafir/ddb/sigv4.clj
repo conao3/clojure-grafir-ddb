@@ -120,15 +120,21 @@
 
 (defn- canonical-uri
   ^String [path]
-  (let [segments (reduce (fn [acc segment]
+  (let [p (or path "")
+        raw-segments (str/split p #"/" -1)
+        last-seg (peek raw-segments)
+        trailing-dir? (or (str/ends-with? p "/")
+                          (= "." last-seg)
+                          (= ".." last-seg))
+        segments (reduce (fn [acc segment]
                            (case segment
                              ("" ".") acc
                              ".." (if (seq acc) (pop acc) acc)
                              (conj acc (uri-encode segment))))
                          []
-                         (str/split (or path "") #"/"))]
+                         raw-segments)]
     (str "/" (str/join "/" segments)
-         (when (and (seq segments) (str/ends-with? path "/")) "/"))))
+         (when (and (seq segments) trailing-dir?) "/"))))
 
 
 (defn- canonical-query
@@ -220,13 +226,44 @@
       (hmac-sha256 "aws4_request")))
 
 
+(defn- has-control-chars?
+  [^String s]
+  (boolean (re-find #"[\u0000-\u0008\u000a-\u001f\u007f]" s)))
+
+
+(defn- valid-scope-token?
+  [s]
+  (and (string? s)
+       (not (str/blank? s))
+       (not (has-control-chars? s))
+       (not (boolean (re-find #"[\s/,;=]" s)))))
+
+
 (defn- validate-credentials!
-  [{:keys [access-key-id secret-access-key] :as creds}]
+  [{:keys [access-key-id secret-access-key session-token] :as creds}]
   (when-not (and (string? access-key-id) (not (str/blank? access-key-id))
                  (string? secret-access-key) (not (str/blank? secret-access-key)))
     (throw (ex-info "AWS credentials require :access-key-id and :secret-access-key"
                     {:grafir/error :missing-aws-credentials})))
+  (when-not (and (valid-scope-token? access-key-id)
+                 (not (has-control-chars? secret-access-key))
+                 (or (nil? session-token)
+                     (and (string? session-token) (not (has-control-chars? session-token)))))
+    (throw (ex-info "AWS credentials contain invalid control or delimiter characters"
+                    {:grafir/error :invalid-aws-credentials})))
   creds)
+
+
+(defn- validate-sign-headers!
+  [headers]
+  (doseq [[k v] headers]
+    (when (or (str/blank? k) (has-control-chars? k) (boolean (re-find #"[\s:]" k)))
+      (throw (ex-info "Invalid HTTP header name for SigV4 signing"
+                      {:grafir/error :invalid-sigv4-header :header k})))
+    (doseq [item (if (sequential? v) v [v])]
+      (when (has-control-chars? (str item))
+        (throw (ex-info "HTTP header value contains control characters"
+                        {:grafir/error :invalid-sigv4-header :header k}))))))
 
 
 (defn sign
@@ -240,11 +277,17 @@
   `{:credentials {:access-key-id :secret-access-key :session-token}
     :region :service :instant}`. Header names of the result are lowercase."
   [request {:keys [credentials region service ^Instant instant]}]
+  (when-not (and (valid-scope-token? region) (valid-scope-token? service))
+    (throw (ex-info "SigV4 :region and :service must be non-blank tokens without whitespace or delimiters"
+                    {:grafir/error :invalid-sigv4-input
+                     :region region
+                     :service service})))
   (let [{:keys [access-key-id secret-access-key session-token]} (validate-credentials! credentials)
         instant (or instant (Instant/now))
         base-headers (into {}
                            (map (fn [[k v]] [(str/lower-case (if (keyword? k) (name k) (str k))) v]))
                            (:headers request))
+        _ (validate-sign-headers! base-headers)
         headers (cond-> (assoc base-headers "x-amz-date" (amz-date instant))
                   (and (string? session-token) (not (str/blank? session-token)))
                   (assoc "x-amz-security-token" session-token))

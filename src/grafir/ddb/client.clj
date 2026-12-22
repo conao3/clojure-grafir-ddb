@@ -24,13 +24,16 @@
     (java.net.http
       HttpClient
       HttpClient$Version
+      HttpConnectTimeoutException
       HttpRequest
       HttpRequest$BodyPublishers
       HttpResponse
       HttpResponse$BodyHandlers
       HttpTimeoutException)
     (java.time
-      Duration)))
+      Duration)
+    (java.util.concurrent
+      ThreadLocalRandom)))
 
 
 (set! *warn-on-reflection* true)
@@ -76,6 +79,7 @@
                        a zero-argument function returning one; when absent the
                        `AWS_*` variables are read on every call
   - `:http-client`     a `java.net.http.HttpClient` (HTTP/1.1 by default)
+  - `:connect-timeout-ms` TCP connect timeout for the default `HttpClient` (default 5000)
   - `:max-retries`     transient error retries per call (default 3)
   - `:base-backoff-ms` exponential backoff base (default 25)
   - `:timeout-ms`      per-call budget when the caller gives none (default 10000)
@@ -97,7 +101,9 @@
                     (not (str/blank? (.getHost uri)))
                     (nil? (.getRawUserInfo uri))
                     (nil? (.getRawFragment uri)))
-       (throw (ex-info "DynamoDB endpoint must be an absolute HTTP(S) URL without user info or a fragment" {})))
+       (throw (ex-info "DynamoDB endpoint must be an absolute HTTP(S) URL without user info or a fragment"
+                       {:grafir/error :invalid-ddb-endpoint
+                        :endpoint (str endpoint)})))
      {:ddb/client? true
       :endpoint (str endpoint)
       :uri uri
@@ -107,6 +113,7 @@
       :region region
       :credentials credentials
       :http-client (or http-client (build-http-client (or connect-timeout-ms 5000)))
+      :owns-http-client? (nil? http-client)
       :max-retries (long (or max-retries 3))
       :base-backoff-ms (long (or base-backoff-ms 25))
       :timeout-ms (long (or timeout-ms default-timeout-ms))
@@ -117,6 +124,16 @@
   "Whether `x` is a client made by `make-client`."
   [x]
   (and (map? x) (true? (:ddb/client? x))))
+
+
+(defn close!
+  "Close the internal `HttpClient` created by `make-client`. Leaves an
+  externally supplied `:http-client` open and returns nil."
+  [client]
+  (when (and (client? client) (:owns-http-client? client))
+    (when-let [^HttpClient hc (:http-client client)]
+      (.close hc)))
+  nil)
 
 
 ;; Deadlines
@@ -179,7 +196,8 @@
   [client operation attempt deadline]
   (let [base (* (max 0 (min 10000 (long (:base-backoff-ms client)))) (bit-shift-left 1 (min attempt 10)))
         cap-ms (min base 10000)
-        delay-ms (+ (quot cap-ms 2) (long (rand-int (int (max 1 (quot cap-ms 2))))))]
+        jitter-bound (max 1 (long (quot cap-ms 2)))
+        delay-ms (+ (quot cap-ms 2) (.nextLong (ThreadLocalRandom/current) jitter-bound))]
     (if (< (inc delay-ms) (remaining-ms deadline))
       (try
         (Thread/sleep delay-ms)
@@ -195,7 +213,12 @@
 (defn- send-once
   "One signed request. Returns `{:status :body}`."
   [client ^String target ^String body ^long deadline]
-  (let [creds (sigv4/resolve-credentials (:credentials client))
+  (let [creds (try
+                (sigv4/resolve-credentials (:credentials client))
+                (catch Exception e
+                  (throw (ex-info (or (.getMessage e) "Failed to resolve AWS credentials")
+                                  {:grafir/error :aws-credentials-error}
+                                  e))))
         _ (when-not creds
             (throw (ex-info "No AWS credentials: set :credentials or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY"
                             {:grafir/error :missing-aws-credentials})))
@@ -253,15 +276,22 @@
                            (try
                              (let [data (if (str/blank? body) {} (json/read-str body))]
                                (when-not (map? data)
-                                 (throw (ex-info "Expected a DynamoDB response object" {})))
+                                 (throw (ex-info "Expected a DynamoDB response object"
+                                                 {:grafir/error :invalid-ddb-response
+                                                  :operation operation
+                                                  :status status})))
                                {:ok data})
                              (catch Exception e
-                               {:error (ddb-error operation status "InvalidResponse" (.getMessage e) e)}))
+                               {:error (ddb-error operation status "InvalidResponse" (.getMessage e) e)
+                                :retry? true}))
                            (let [{:keys [error-type message]} (parse-error-body body)
-                                 cause (ex-info (str (or error-type "HTTP " status) ": " (or message body))
+                                 cause (ex-info (str (or error-type (str "HTTP " status)) ": " (or message body))
                                                 {:status status :error-type error-type :body body})]
                              {:error (ddb-error operation status error-type message cause)
                               :retry? (retryable? status error-type)})))
+                       (catch HttpConnectTimeoutException e
+                         {:error (ddb-error operation nil "ConnectTimeout" (.getMessage e) e)
+                          :retry? true})
                        (catch HttpTimeoutException e
                          {:error (ddb-error operation nil "Timeout" (.getMessage e) e)
                           :retry? false})
@@ -271,7 +301,17 @@
                        (catch InterruptedException e
                          (.interrupt (Thread/currentThread))
                          {:error (ddb-error operation nil "Interrupted" (.getMessage e) e)
-                          :retry? false}))]
+                          :retry? false})
+                       (catch Exception e
+                         (let [err-code (:grafir/error (ex-data e))
+                               err-type (if (contains? #{:missing-aws-credentials
+                                                         :invalid-aws-credentials
+                                                         :aws-credentials-error}
+                                                       err-code)
+                                          "Credentials"
+                                          "ClientError")]
+                           {:error (ddb-error operation nil err-type (.getMessage e) e)
+                            :retry? false})))]
          (cond
            (contains? outcome :ok)
            (let [response (:ok outcome)]

@@ -40,15 +40,16 @@
                           (with-open [out (.getResponseBody ex)]
                             (.write out bs))))))
     (.start server)
-    (try
-      (let [c (client/make-client {:endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))
-                                   :region "us-east-1"
-                                   :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
-                                   :base-backoff-ms 1
-                                   :timeout-ms 5000})]
-        [(try (f c) (catch Exception e e)) (mapv #(assoc % :client-host (:host c)) @requests)])
-      (finally
-        (.stop server 0)))))
+    (let [c (client/make-client {:endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))
+                                 :region "us-east-1"
+                                 :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                 :base-backoff-ms 1
+                                 :timeout-ms 5000})]
+      (try
+        [(try (f c) (catch Exception e e)) (mapv #(assoc % :client-host (:host c)) @requests)]
+        (finally
+          (client/close! c)
+          (.stop server 0))))))
 
 
 (deftest signed-requests
@@ -62,10 +63,14 @@
 
 
 (deftest signed-host
-  (is (= "dynamodb.us-east-1.amazonaws.com"
-         (:host (client/make-client {:endpoint "https://dynamodb.us-east-1.amazonaws.com:443"}))))
-  (is (= "localhost:8000" (:host (client/make-client {:endpoint "http://localhost:8000"}))))
-  (is (= "localhost" (:host (client/make-client {:endpoint "http://localhost:80/"})))))
+  (doseq [[endpoint expected] [["https://dynamodb.us-east-1.amazonaws.com:443" "dynamodb.us-east-1.amazonaws.com"]
+                               ["http://localhost:8000" "localhost:8000"]
+                               ["http://localhost:80/" "localhost"]]]
+    (let [c (client/make-client {:endpoint endpoint})]
+      (try
+        (is (= expected (:host c)))
+        (finally
+          (client/close! c))))))
 
 
 (deftest transient-errors-are-retried
@@ -85,7 +90,7 @@
 (deftest malformed-success-response-is-masked
   (let [[e reqs] (with-server (fn [_ _] [200 ["not" "an" "object"]])
                    #(client/query % {"TableName" "t"}))]
-    (is (= 1 (count reqs)))
+    (is (= 4 (count reqs)))
     (is (= "Database query failed" (ex-message e)))
     (is (= "InvalidResponse" (:error-type (ex-data e))))
     (is (= "Expected a DynamoDB response object" (ex-message (ex-cause e))))))
@@ -207,4 +212,5 @@
           (when (#{:drop-reused :reset-reused} mode)
             (is (= 1 @(:dropped p)) "the second call first met the closed pooled connection"))
           (finally
+            (client/close! c)
             (peer/stop p)))))))
