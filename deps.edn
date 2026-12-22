@@ -16,6 +16,6 @@
           :ns-default build
           :build/project {:lib io.github.conao3/grafir-ddb
                           :version "0.1.1"
-                          :description "Inspectable DynamoDB adapter and AWS Lambda runtime helper for Grafir with a Lean 4 verified access kernel."
+                          :description "Inspectable DynamoDB adapter and AWS Lambda runtime helper for grafir with a Lean 4 verified access kernel."
                           :url "https://github.com/conao3/clojure-grafir-ddb"
                           :license "Apache-2.0"}}}}

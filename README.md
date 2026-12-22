@@ -16,8 +16,10 @@
 
 <p align="center">
   <a href="#quick-example">Quick Example</a> |
+  <a href="#features">Features</a> |
   <a href="#installation-depsedn">Installation</a> |
   <a href="#aws-lambda-and-graalvm-native-image">Lambda & Native Image</a> |
+  <a href="#defaults-and-limitations">Defaults & Limitations</a> |
   <a href="#verification">Verification</a> |
   <a href="#documentation">Documentation</a> |
   <a href="#development">Development</a> |
@@ -26,11 +28,24 @@
 
 # grafir-ddb
 
-`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source Amazon DynamoDB adapter and AWS Lambda (`provided.al2023`) runtime helper for [grafir](https://github.com/conao3/clojure-grafir). It compiles GraphQL operations into inspectable DynamoDB request plans (`GetItem`, `Query`, `BatchGetItem`) before any network I/O, enforces Single-Table tenant key binding and projection minimization through a Lean 4 verified kernel, and talks to DynamoDB using only JDK `java.net.http.HttpClient` and SigV4 with zero AWS Java SDK v2 dependencies.
+Hand-written DynamoDB GraphQL resolvers bury access patterns inside imperative code: a missing `:sub` claim can turn `(str "U#" (:sub ctx))` into a bare `"U#"` prefix, masked columns still cross the wire before post-filtering, and accidental `Scan` or N+1 lookups stay hidden until queries hit AWS. Adding AWS Java SDK v2 and Netty on top increases cold-start time, binary size, and reflection configuration on AWS Lambda.
+
+`grafir-ddb` (`io.github.conao3/grafir-ddb`) compiles [grafir](https://github.com/conao3/clojure-grafir) GraphQL operations into plain EDN DynamoDB requests (`GetItem`, `Query`, `BatchGetItem`) before any network I/O, checks key binding and projection rules through a Lean 4 verified kernel, and executes signed DynamoDB JSON 1.0 calls and `provided.al2023` Lambda loops over standard JDK `java.net.http.HttpClient`.
+
+Run the offline README plan check from a checkout with one command (zero AWS credentials or network calls):
+
+```bash
+nix develop -c clojure -M:test --focus grafir.ddb.readme-test
+```
+
+| Scenario | Before (manual resolver + AWS SDK v2) | After (`grafir-ddb` Plan IR + JDK HTTP) |
+|---|---|---|
+| Missing tenant operand (`{:user-id "u-42"}` without `:sub`) | `(str "U#" (:sub ctx))` builds `"U#"` at runtime | `grafir/explain` emits `{:step/kind :ddb/empty, :ddb/empty-reason :missing-key-operand}` and sends 0 requests |
+| Unauthorized `:on-deny :mask` field (`notes` for `:member`) | Attribute is read from DynamoDB and stripped in memory | Omitted from `ProjectionExpression` (`"#a2, #a3, #a0, #a1"` over `note_id`, `title`, `pk`, `sk` only) |
+| Unintended `Scan` or N+1 child lookups | Discovered in production metrics or logs | `Scan` fails schema compilation; `:parent/*` lookups deduplicate into 100-key `BatchGetItem` chunks |
+| AWS Lambda runtime footprint | AWS Java SDK v2 + Netty + reflection configs | JDK `HttpClient` + `javax.crypto` SigV4 with 0 reflection warnings on JVM and GraalVM `native-image` |
 
 **Name Origin:** `grafir-ddb` pairs **grafir** (the inspectable Plan-IR GraphQL engine) with **DDB** (Amazon DynamoDB).
-
-**Primary Use Case:** A JVM Clojure or GraalVM `native-image` AWS Lambda engineer inspects every DynamoDB `GetItem`, `Query`, and `BatchGetItem` request, tenant partition key binding, `ProjectionExpression`, and `FilterExpression` as plain EDN before touching AWS, catching unintended `Scan`s and cross-tenant key leaks in millisecond unit tests.
 
 ## Quick Example
 
@@ -75,27 +90,23 @@
 ```
 
 `grafir/explain` returns an immutable Plan IR EDN map without AWS credentials or network access:
-- The partition key is bound to `"U#u-42"` and the sort key condition is `begins_with(#a1, :v1)` with `"NOTE#"`; every attribute name goes through `ExpressionAttributeNames`, so reserved words never collide.
+- The partition key is bound to `"U#u-42"` and the sort key condition is `begins_with(#a1, :v1)` with `"NOTE#"`; every attribute name goes through `ExpressionAttributeNames`, so DynamoDB reserved words never collide.
 - The statically denied masked field `notes` is omitted from `ProjectionExpression`.
 - A ctx without `:sub` (for example `{:user-id "u-42"}`) plans a `:ddb/empty` step: no request is sent, and no partial key such as `"U#"` is ever built.
 
-To execute, give the adapter a client (`(grafir-ddb/adapter {:client (grafir-ddb/make-client)})`, configured from `DYNAMODB_ENDPOINT`, `AWS_REGION`, and `AWS_*` credentials) and call `grafir/execute`.
+To execute against DynamoDB, supply a client (`(grafir-ddb/adapter {:client (grafir-ddb/make-client)})`, configured from `DYNAMODB_ENDPOINT`, `AWS_REGION`, and `AWS_*` credentials) and call `grafir/execute`.
 
-### Read consistency and capacity
+## Features
 
-Set `:ddb/consistent-read? true` on a field for strongly consistent table or
-local secondary index reads. DynamoDB does not support strong consistency on
-global secondary indexes.
+See [Schema Metadata in `docs/architecture.md`](docs/architecture.md#schema-metadata) for the complete `:ddb/*` type and field reference:
 
-Set `:ddb/return-consumed-capacity` on a field to `:total` or `:indexes` to
-request capacity totals or table and index details. The option is visible
-as `"ReturnConsumedCapacity"` in `grafir/explain` and is omitted by default.
-To receive the reported values, pass `:on-consumed-capacity` to
-`grafir-ddb/adapter`, or override it for one GraphQL execution with
-`:adapter-ctx {:ddb/on-consumed-capacity callback}`. The callback takes the
-DynamoDB operation name and one raw DynamoDB capacity map per table reported
-for each response, including query pages, batch chunks, and successful
-responses with unprocessed keys. This does not change GraphQL results.
+- **Single-Table key templates (`:ddb/pk`, `:ddb/sk`)**: Combine literals, `:ctx/*` claims, `:arg/*` GraphQL arguments, and `:parent/*` keys with `:prefix`, `:concat`, `:=`, `:begins-with`, `:between`, `:<`, `:<=`, `:>`, and `:>=` over `:S` or `:N` key attributes.
+- **Secondary indexes (`:ddb/index`)**: Query GSIs and LSIs with `:ddb/pk-attr`, `:ddb/sk-attr`, and `:ddb/table-key-attrs` cursor validation.
+- **Relay connections (`:ddb/connection?`)**: Paginate `edges { node cursor }` and `pageInfo` using canonical URL-safe Base64 `ExclusiveStartKey` cursors and bounded `:ddb/max-pages` filter scans.
+- **JSON payload attributes (`:ddb/json-attr`, `:ddb/json?`)**: Project a single `S` JSON attribute (such as `data`) only when payload fields are selected, while top-level attributes always take precedence.
+- **Row authorization and filters (`:ddb/row-authz`, `:ddb/filters`, `:ddb/args`)**: Partially evaluate `grafir.auth` rules at plan time, compile residual predicates and filters into `FilterExpression`, re-verify returned rows in process, and block filter, key, or cursor inference over unauthorized masked or guarded fields.
+- **100-key `BatchGetItem` and child queries (`:parent/*`)**: Deduplicate sibling point lookups into chunks of at most 100 keys with bounded `UnprocessedKeys` backoff under the remaining request deadline.
+- **Read consistency and capacity telemetry (`:ddb/consistent-read?`, `:ddb/return-consumed-capacity`)**: Request strong consistency on tables or LSIs, and inspect or stream per-table `ConsumedCapacity` maps via `:on-consumed-capacity` (or per-request `:ddb/on-consumed-capacity` in `:adapter-ctx`) without altering GraphQL responses.
 
 ## Installation (`deps.edn`)
 
@@ -104,9 +115,14 @@ responses with unprocessed keys. This does not change GraphQL results.
         io.github.conao3/grafir-ddb {:mvn/version "0.1.1"}}}
 ```
 
+Public namespaces:
+- `grafir.ddb.core`: `adapter`, `make-client`, `encode-item`, `decode-item`, `encode-cursor`, `decode-cursor`.
+- `grafir.ddb.client`: low-level signed DynamoDB operations (`put-item`, `update-item`, `delete-item`, `get-item`, `query`, `batch-get-item`, `close!`) for GraphQL mutation resolvers and lifecycle management.
+- `grafir.ddb.lambda`: API Gateway v1/v2 Ring converters, `ring-lambda-handler`, and `run-runtime-loop!`.
+
 ## AWS Lambda and GraalVM `native-image`
 
-`grafir.ddb.lambda` bridges API Gateway HTTP API (v2) and REST API (v1) events to `grafir.http/ring-handler` and includes a zero-dependency `provided.al2023` Custom Runtime loop (`run-runtime-loop!`) using `java.net.http.HttpClient`. All namespaces compile with zero reflection warnings.
+`grafir.ddb.lambda` converts API Gateway HTTP API (v2) and REST API (v1) events to and from Ring maps, builds `grafir.http/ring-handler` once at cold start with per-invocation deadline propagation (`:timeout-ms-fn`), and provides a zero-dependency `provided.al2023` Custom Runtime loop (`run-runtime-loop!`). All namespaces compile with zero reflection warnings.
 
 ```clojure
 (require '[grafir.ddb.lambda :as lambda])
@@ -121,30 +137,39 @@ responses with unprocessed keys. This does not change GraphQL results.
                 :timeout-ms 10000}))}))   ; also bounded by Lambda-Runtime-Deadline-Ms
 ```
 
-`make test-native` builds a standalone `native-image` binary with no reflection or resource configuration and runs it offline (`grafir.core/explain`) and against a live `moto_server` through `ring-lambda-handler`: the binary starts and plans in 10 to 20 ms and answers a Lambda GraphQL invocation over SigV4-signed HTTP in about 15 to 20 ms (see [docs/architecture.md](docs/architecture.md#graalvm-native-image-smoke-test-make-test-native)).
+The default `:context-fn` extracts authorizer claims (`requestContext.authorizer.jwt.claims` for v2, `requestContext.authorizer.claims` for v1) into `{:sub <sub> :claims claims}`.
 
-The default `:context-fn` turns authorizer claims (`requestContext.authorizer.jwt.claims` for v2, `requestContext.authorizer.claims` for v1) into `{:sub <sub> :claims claims}`.
+`make test-native` builds a standalone GraalVM CE 25 `native-image` binary with no reflection or resource configuration files and exercises both offline `grafir.core/explain` and live `moto_server` invocations through `ring-lambda-handler`. On 6-core `x86_64` Linux (GraalVM CE 25.0.5.1), the binary starts and plans 4 queries in 9 to 16 ms and answers a signed Lambda GraphQL invocation in 14 to 20 ms (`provided.al2023` `arm64` is the target deployment runtime; see [docs/architecture.md](docs/architecture.md#graalvm-native-image-smoke-test-make-test-native)).
+
+## Defaults and Limitations
+
+- **Region and credentials**: `make-client` reads `AWS_REGION` / `AWS_DEFAULT_REGION` and falls back to `us-east-1` when neither `:region` nor those variables are set. Credentials come from `:credentials` (a map or 0-arg provider function) or `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`; EC2/ECS IMDS and `~/.aws` profile files are not queried.
+- **Timeouts, retries, and page caps**: Default `:timeout-ms` is `10000`, `:connect-timeout-ms` is `5000`, `:max-retries` is `3` (`:base-backoff-ms` `25`), `:max-unprocessed-retries` is `8`, and `:ddb/max-pages` is `5`. DynamoDB evaluates `Query` `Limit` before `FilterExpression`; non-connection `:many` list queries stop at their page budget without unbounded read-ahead, while `:ddb/connection? true` returns `hasNextPage` and a resumable `endCursor`.
+- **Endpoint TLS**: `:endpoint` and `DYNAMODB_ENDPOINT` accept `http://` URLs for local emulators (`moto_server`, DynamoDB Local). Always use `https://` outside loopback testing so `x-amz-security-token` and item data are never sent in cleartext.
+- **Cursors, scalar precision, and set ordering**: Pagination cursors are canonical URL-safe Base64 JSON `ExclusiveStartKey` maps validated against the bound partition key and key types; they are not encrypted. GraphQL `:Float` aligns DynamoDB 38-digit `N` numbers to IEEE-754 `double` (use a custom scalar when exact `BigDecimal` precision is required). Decoded numeric sets (`NS`) sort numerically and other sets sort lexicographically.
+- **Adapter vs low-level client boundary**: `Scan` rejection, fail-closed key templates, and mask non-interference are enforced by `grafir.ddb.core/adapter`. `grafir.ddb.client` sends arbitrary signed DynamoDB operations without schema checks so mutation resolvers and fixtures can write items directly.
 
 ## Verification
 
-Core access safety (fail-closed key templates, Scan rejection, static-deny projection omission, and 100-key `BatchGetItem` chunking) is proved in Lean 4 (`lean/`), mutation-audited with `leanassay` (`audit/`, 68 mutants, 62 killed, 6 stillborn, 0 holes, and 0 timeouts), and compiled to Clojure (`src/grafir/ddb/generated/`) via `leanfran`. End-to-end execution is verified against a live HTTP DynamoDB server (`moto_server` or `DYNAMODB_ENDPOINT`) and GraalVM `native-image`.
+Core access safety (fail-closed key templates, `Scan` rejection, static-deny projection omission, and 100-key `BatchGetItem` chunking) is proved in Lean 4 (`lean/`), mutation-audited with `leanassay` (`audit/`, 68 mutants, 62 killed, 6 stillborn, 0 holes, and 0 timeouts), and compiled to Clojure (`src/grafir/ddb/generated/`) via `leanfran`. See [Trusted Computing Base in `docs/architecture.md`](docs/architecture.md#trusted-computing-base-tcb) for the exact boundary between Lean proofs and Clojure test suites.
 
 ## Documentation
 
 - [CHARTER.md](CHARTER.md): Immutable product purpose and invariants.
-- [REQUIREMENTS.md](REQUIREMENTS.md): Ideal user-facing requirements.
-- [docs/architecture.md](docs/architecture.md): Internal architecture, Lean kernel, and Lambda integration.
+- [REQUIREMENTS.md](REQUIREMENTS.md): User-facing functional and quality requirements.
+- [docs/architecture.md](docs/architecture.md): Internal architecture, Schema Metadata reference, Trusted Computing Base (TCB), and Lambda integration.
 
 ## Development
 
-CI runs `make check`, which builds the Lean sources and checks proof hygiene under `lean/` using `lean/leankeel.toml`. The separate `make audit` target uses `lean-leanassay` at `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`.
+CI runs `make check`, `make jar`, and (when Lean or audit files change) `make audit`.
 
 ```bash
 nix develop
-make check        # formatting, Lean build and hygiene, code generation, lint, and tests
+make check        # formatting, Lean build and hygiene, code generation, lint, and unit + moto_server tests
 make audit        # Lean 4 mutation audit via leanassay
-make test-ddb     # Live HTTP DynamoDB integration tests (moto_server or DYNAMODB_ENDPOINT)
+make test-ddb     # Live HTTP DynamoDB integration tests (loopback moto_server or DYNAMODB_ENDPOINT)
 make test-native  # GraalVM native-image smoke build and execution test
+make jar          # Build Clojars JAR and POM artifacts
 ```
 
 ## License

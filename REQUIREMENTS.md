@@ -1,4 +1,4 @@
-# Grafir-DDB Requirements
+# grafir-ddb Requirements
 
 This document defines the ideal functional and quality requirements of `io.github.conao3/grafir-ddb` from the user's perspective. Each requirement carries an unordered 5-character lowercase alphanumeric ID (`REQ-xxxxx`).
 

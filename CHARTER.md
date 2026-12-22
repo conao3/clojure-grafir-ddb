@@ -1,6 +1,6 @@
-# Grafir-DDB Project Charter
+# grafir-ddb Project Charter
 
-`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source DynamoDB adapter and AWS Lambda runtime helper for [Grafir](https://github.com/conao3/clojure-grafir) on JVM Clojure and GraalVM `native-image`.
+`grafir-ddb` (`io.github.conao3/grafir-ddb`) is an open-source DynamoDB adapter and AWS Lambda runtime helper for [grafir](https://github.com/conao3/clojure-grafir) on JVM Clojure and GraalVM `native-image`.
 
 ## Purpose
 

@@ -1,5 +1,5 @@
 {
-  description = "grafir-ddb: Inspectable DynamoDB adapter and AWS Lambda helper for Grafir with a Lean 4 verified kernel";
+  description = "grafir-ddb: Inspectable DynamoDB adapter and AWS Lambda helper for grafir with a Lean 4 verified kernel";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
