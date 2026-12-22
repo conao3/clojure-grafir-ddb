@@ -219,9 +219,9 @@
   [key-type ^String s]
   (case key-type
     :N (try
-         {"N" (str (codec/parse-number s))}
+         {"N" (codec/canonical-number-string s)}
          (catch Exception _
-           (throw (public-input-error (str "Key value " (pr-str s) " is not a number")
+           (throw (public-input-error (str "Key value " (pr-str s) " is not a valid DynamoDB number")
                                       {:grafir/error :invalid-key-value}))))
     {"S" s}))
 

@@ -23,11 +23,18 @@
 ;; Row decoding
 ;; ---------------------------------------------------------------------------
 
+(defn- sort-set
+  [s]
+  (if (every? number? s)
+    (sort s)
+    (sort-by str s)))
+
+
 (defn- align
   [{:keys [scalar list?]} v]
   (cond
     (nil? v) nil
-    (and list? (set? v)) (mapv #(codec/align-scalar scalar %) (sort-by str v))
+    (and list? (set? v)) (mapv #(codec/align-scalar scalar %) (sort-set v))
     (and list? (sequential? v)) (mapv #(codec/align-scalar scalar %) v)
     :else (codec/align-scalar scalar v)))
 
@@ -296,7 +303,7 @@
           named (schema/unwrap-type t)]
       (if (contains? #{:String :ID :Int :Float :Boolean} named)
         (align {:scalar named :list? (schema/list-type? t)} v)
-        (if (set? v) (vec (sort-by str v)) v)))))
+        (if (set? v) (vec (sort-set v)) v)))))
 
 
 ;; ---------------------------------------------------------------------------

@@ -34,17 +34,98 @@
 
 ;; Numbers
 
+(def ^:private max-number-text-length 1024)
+(def ^:private max-plain-scale 167)
+
+
+(defn valid-ddb-number?
+  "Whether `x` (`BigDecimal` or numeric string) is within DynamoDB's `N`
+  range: zero, or at most 38 significant digits with scientific exponent in
+  `[-130, 125]`. Checks the raw exponent before stripping trailing zeros so
+  extreme exponents cannot trigger scale expansion."
+  [x]
+  (cond
+    (instance? BigDecimal x)
+    (let [^BigDecimal bd x]
+      (or (zero? (.signum bd))
+          (let [raw-exp (- (dec (long (.precision bd))) (long (.scale bd)))]
+            (and (<= -130 raw-exp 125)
+                 (<= (.precision (.stripTrailingZeros bd)) 38)))))
+
+    (string? x)
+    (let [s (str/trim x)]
+      (and (not (empty? s))
+           (<= (count s) (long max-number-text-length))
+           (try
+             (valid-ddb-number? (BigDecimal. s))
+             (catch NumberFormatException _ false))))
+
+    :else false))
+
+
+(defn- ensure-ddb-number!
+  ^BigDecimal [^BigDecimal bd original]
+  (when-not (valid-ddb-number? bd)
+    (throw (ex-info "DynamoDB number out of range (max 38 digits, exponent -130..125)"
+                    {:value original})))
+  bd)
+
+
+(defn canonical-number-string
+  "Validate `s` as a DynamoDB `N` string and return its canonical plain
+  decimal representation without trailing fractional zeros."
+  ^String [^String s]
+  (when-not (string? s)
+    (throw (ex-info "Malformed DynamoDB number" {:value s})))
+  (let [trimmed (str/trim s)]
+    (when (or (empty? trimmed) (> (count trimmed) (long max-number-text-length)))
+      (throw (ex-info "Malformed DynamoDB number" {:value s})))
+    (let [^BigDecimal bd (try
+                           (BigDecimal. trimmed)
+                           (catch NumberFormatException e
+                             (throw (ex-info "Malformed DynamoDB number" {:value s} e))))]
+      (ensure-ddb-number! bd s)
+      (if (zero? (.signum bd))
+        "0"
+        (.toPlainString (.stripTrailingZeros bd))))))
+
+
 (defn- number-string
   "The canonical DynamoDB `N` text of a Clojure number."
   ^String [n]
   (cond
-    (instance? Long n) (str n)
-    (instance? Integer n) (str n)
-    (instance? Short n) (str n)
-    (instance? Byte n) (str n)
-    (instance? BigInteger n) (str n)
-    (instance? clojure.lang.BigInt n) (str (biginteger n))
-    (instance? BigDecimal n) (.toPlainString ^BigDecimal n)
+    (or (instance? Long n)
+        (instance? Integer n)
+        (instance? Short n)
+        (instance? Byte n))
+    (str n)
+
+    (instance? BigInteger n)
+    (.toPlainString (ensure-ddb-number! (BigDecimal. ^BigInteger n) n))
+
+    (instance? clojure.lang.BigInt n)
+    (.toPlainString (ensure-ddb-number! (BigDecimal. ^BigInteger (biginteger n)) n))
+
+    (instance? BigDecimal n)
+    (let [^BigDecimal bd (ensure-ddb-number! n n)]
+      (cond
+        (zero? (.signum bd)) (if (<= 0 (.scale bd) (long max-plain-scale))
+                               (.toPlainString bd)
+                               "0")
+        (> (.scale bd) (long max-plain-scale)) (.toPlainString (.stripTrailingZeros bd))
+        :else (.toPlainString bd)))
+
+    (instance? clojure.lang.Ratio n)
+    (let [^clojure.lang.Ratio r n
+          ^BigDecimal bd (try
+                           (.divide (BigDecimal. (.numerator r))
+                                    (BigDecimal. (.denominator r)))
+                           (catch ArithmeticException e
+                             (throw (ex-info "DynamoDB numbers require a finite decimal representation"
+                                             {:value n}
+                                             e))))]
+      (.toPlainString (.stripTrailingZeros (ensure-ddb-number! bd n))))
+
     (or (instance? Double n) (instance? Float n))
     (let [d (double n)]
       (when (or (Double/isNaN d) (Double/isInfinite d))
@@ -52,7 +133,8 @@
       (let [bd (if (instance? Float n)
                  (BigDecimal. (Float/toString (float n)))
                  (BigDecimal/valueOf d))]
-        (.toPlainString (.stripTrailingZeros bd))))
+        (.toPlainString (.stripTrailingZeros (ensure-ddb-number! bd n)))))
+
     :else (throw (ex-info "Unsupported number type for DynamoDB N" {:value n :type (type n)}))))
 
 
@@ -64,17 +146,27 @@
   "Parse DynamoDB `N` text exactly: a `Long` for an integral value within the
   `long` range, otherwise a `BigDecimal`."
   [^String s]
-  (let [^BigDecimal bd (try
-                         (BigDecimal. (str/trim s))
-                         (catch NumberFormatException _
-                           (throw (ex-info "Malformed DynamoDB number" {:value s}))))
-        integral? (or (zero? (.signum bd))
-                      (<= (.scale (.stripTrailingZeros bd)) 0))]
-    (if (and integral?
-             (not (neg? (.compareTo bd ^BigDecimal long-min)))
-             (not (pos? (.compareTo bd ^BigDecimal long-max))))
-      (.longValueExact (.setScale bd 0))
-      bd)))
+  (when-not (string? s)
+    (throw (ex-info "Malformed DynamoDB number" {:value s})))
+  (let [trimmed (str/trim s)]
+    (when (or (empty? trimmed) (> (count trimmed) (long max-number-text-length)))
+      (throw (ex-info "Malformed DynamoDB number" {:value s})))
+    (let [^BigDecimal bd (try
+                           (BigDecimal. trimmed)
+                           (catch NumberFormatException e
+                             (throw (ex-info "Malformed DynamoDB number" {:value s} e))))]
+      (ensure-ddb-number! bd s)
+      (if (zero? (.signum bd))
+        0
+        (let [stripped (.stripTrailingZeros bd)
+              integral? (<= (.scale stripped) 0)]
+          (if (and integral?
+                   (not (neg? (.compareTo stripped ^BigDecimal long-min)))
+                   (not (pos? (.compareTo stripped ^BigDecimal long-max))))
+            (.longValueExact stripped)
+            (if (> (.scale bd) (long max-plain-scale))
+              stripped
+              bd)))))))
 
 
 ;; Base64
@@ -147,9 +239,11 @@
     :else (throw (ex-info "Unsupported value for a DynamoDB AttributeValue" {:value v :type (type v)}))))
 
 
-(defn- av-get
-  [av k]
-  (if (contains? av k) (get av k) (get av (keyword k))))
+(defn- malformed-av
+  ([av]
+   (ex-info "Malformed DynamoDB AttributeValue" {:value av}))
+  ([av ^Throwable cause]
+   (ex-info "Malformed DynamoDB AttributeValue" {:value av} cause)))
 
 
 (defn decode-value
@@ -158,22 +252,54 @@
   becomes a vector of byte arrays (byte arrays have identity equality)."
   [av]
   (when-not (and (map? av) (= 1 (count av)))
-    (throw (ex-info "Malformed DynamoDB AttributeValue" {:value av})))
-  (let [[tag _] (first av)
-        tag (if (keyword? tag) (name tag) tag)
-        x (av-get av tag)]
+    (throw (malformed-av av)))
+  (let [[raw-tag x] (first av)
+        _ (when-not (or (string? raw-tag) (and (keyword? raw-tag) (nil? (namespace raw-tag))))
+            (throw (malformed-av av)))
+        tag (if (keyword? raw-tag) (name raw-tag) raw-tag)]
     (case tag
-      "S" x
-      "N" (parse-number x)
-      "BOOL" (boolean x)
-      "NULL" nil
-      "M" (into {} (map (fn [[k v]] [(keyword (attr-name k)) (decode-value v)])) x)
-      "L" (mapv decode-value x)
-      "SS" (set x)
-      "NS" (into #{} (map parse-number) x)
-      "B" (unb64 x)
-      "BS" (mapv unb64 x)
-      (throw (ex-info "Unknown DynamoDB AttributeValue type" {:value av})))))
+      "S" (if (string? x) x (throw (malformed-av av)))
+      "N" (if (string? x)
+            (try
+              (parse-number x)
+              (catch clojure.lang.ExceptionInfo e
+                (throw (malformed-av av e))))
+            (throw (malformed-av av)))
+      "BOOL" (if (boolean? x) x (throw (malformed-av av)))
+      "NULL" (if (true? x) nil (throw (malformed-av av)))
+      "M" (if (map? x)
+            (into {}
+                  (map (fn [[k v]]
+                         (when-not (or (keyword? k) (string? k))
+                           (throw (malformed-av av)))
+                         [(keyword (attr-name k)) (decode-value v)]))
+                  x)
+            (throw (malformed-av av)))
+      "L" (if (sequential? x)
+            (mapv decode-value x)
+            (throw (malformed-av av)))
+      "SS" (if (and (or (sequential? x) (set? x)) (every? string? x))
+             (set x)
+             (throw (malformed-av av)))
+      "NS" (if (and (or (sequential? x) (set? x)) (every? string? x))
+             (try
+               (into #{} (map parse-number) x)
+               (catch clojure.lang.ExceptionInfo e
+                 (throw (malformed-av av e))))
+             (throw (malformed-av av)))
+      "B" (if (string? x)
+            (try
+              (unb64 x)
+              (catch IllegalArgumentException e
+                (throw (malformed-av av e))))
+            (throw (malformed-av av)))
+      "BS" (if (and (or (sequential? x) (set? x)) (every? string? x))
+             (try
+               (mapv unb64 x)
+               (catch IllegalArgumentException e
+                 (throw (malformed-av av e))))
+             (throw (malformed-av av)))
+      (throw (malformed-av av)))))
 
 
 ;; Items
@@ -301,13 +427,36 @@
 
 
 (defn canonical-key-value
-  "Normalize equivalent number and Base64 representations for key comparison.
-  Do not change the original key sent to DynamoDB."
+  "Normalize equivalent number and Base64 representations (including keyword
+  type tags) for key comparison. Do not change the original key sent to
+  DynamoDB."
   [av]
-  (cond
-    (contains? av "N") {"N" (str (.stripTrailingZeros (BigDecimal. ^String (get av "N"))))}
-    (contains? av "B") {"B" (b64 (unb64 (get av "B")))}
-    :else av))
+  (when-not (and (map? av) (= 1 (count av)))
+    (throw (malformed-av av)))
+  (let [[raw-tag _] (first av)
+        _ (when-not (or (string? raw-tag) (and (keyword? raw-tag) (nil? (namespace raw-tag))))
+            (throw (malformed-av av)))
+        av (canonical-av av)]
+    (cond
+      (contains? av "N")
+      {"N" (canonical-number-string (get av "N"))}
+
+      (contains? av "B")
+      (let [x (get av "B")]
+        (when-not (string? x)
+          (throw (malformed-av av)))
+        (try
+          {"B" (b64 (unb64 x))}
+          (catch IllegalArgumentException e
+            (throw (malformed-av av e)))))
+
+      (contains? av "S")
+      (let [x (get av "S")]
+        (when-not (string? x)
+          (throw (malformed-av av)))
+        av)
+
+      :else av)))
 
 
 (defn- key-av?
@@ -321,20 +470,15 @@
                 (case tag
                   "S" true
                   "B" (pos? (alength (unb64 x)))
-                  "N" (let [n (.stripTrailingZeros (BigDecimal. ^String x))
-                            precision (.precision n)
-                            exponent (- (dec (long precision)) (.scale n))]
-                        (or (zero? (.signum n))
-                            (and (<= precision 38) (<= -130 exponent 125))))
+                  "N" (and (= x (str/trim x)) (valid-ddb-number? x))
                   false)
-                (catch IllegalArgumentException _ false)
-                (catch ArithmeticException _ false))))))
+                (catch IllegalArgumentException _ false))))))
 
 
 (defn decode-cursor
   "Decode an opaque cursor back into a DynamoDB key map (attribute name string
-  to `S`, `N`, or `B` `AttributeValue`). Throws a public `BAD_USER_INPUT`
-  error for anything malformed."
+  to `S`, `N`, or `B` `AttributeValue`). Enforces canonical cursor form and
+  throws a public `BAD_USER_INPUT` error for anything malformed."
   [cursor]
   (when-not (and (string? cursor)
                  (not (str/blank? cursor))
@@ -351,4 +495,7 @@
                    (<= (count m) 4)
                    (every? (fn [[k v]] (and (string? k) (not (str/blank? k)) (key-av? v))) m))
       (throw (invalid-cursor)))
-    (into (sorted-map) m)))
+    (let [canonical (into (sorted-map) m)]
+      (when-not (= cursor (encode-cursor canonical))
+        (throw (invalid-cursor)))
+      canonical)))
