@@ -20,7 +20,9 @@
       ByteArrayInputStream
       ByteArrayOutputStream
       IOException
-      InputStream)
+      InputStream
+      PrintWriter
+      StringWriter)
     (java.net
       URI
       URLEncoder)
@@ -94,7 +96,7 @@
     (string? body) [body false]
     (bytes? body) [(.encodeToString (Base64/getEncoder) ^bytes body) true]
     (instance? InputStream body) [(.encodeToString (Base64/getEncoder) (read-all body)) true]
-    (seq? body) [(apply str body) false]
+    (sequential? body) [(apply str body) false]
     :else [(str body) false]))
 
 
@@ -122,8 +124,12 @@
         http-ctx (ev rc "http")
         headers (lower-headers (or (ev event "headers") {}))
         cookies (ev event "cookies")
+        existing-cookie (get headers "cookie")
         headers (cond-> headers
-                  (seq cookies) (assoc "cookie" (str/join "; " cookies)))
+                  (seq cookies)
+                  (assoc "cookie" (if (and (string? existing-cookie) (not (str/blank? existing-cookie)))
+                                    (str existing-cookie "; " (str/join "; " cookies))
+                                    (str/join "; " cookies))))
         qs (ev event "rawQueryString")
         claims (or (ev-in rc ["authorizer" "jwt" "claims"])
                    (ev-in rc ["authorizer" "lambda"]))]
@@ -169,10 +175,10 @@
   (let [multi (ev event "multiValueQueryStringParameters")
         single (ev event "queryStringParameters")
         pairs (cond
-                (map? multi) (for [[k vs] (sort-by (comp str key) multi)
-                                   v (header-values vs)]
-                               [k v])
-                (map? single) (for [[k v] (sort-by (comp str key) single)] [k v])
+                (and (map? multi) (seq multi)) (for [[k vs] (sort-by (comp str key) multi)
+                                                     v (header-values vs)]
+                                                 [k v])
+                (and (map? single) (seq single)) (for [[k v] (sort-by (comp str key) single)] [k v])
                 :else nil)]
     (when (seq pairs)
       (str/join "&" (map (fn [[k v]] (str (url-encode (if (keyword? k) (name k) k)) "=" (url-encode v))) pairs)))))
@@ -181,10 +187,12 @@
 (defn- v1-headers
   [event]
   (let [multi (ev event "multiValueHeaders")]
-    (if (map? multi)
-      (into {} (map (fn [[k vs]]
-                      [(str/lower-case (if (keyword? k) (name k) (str k)))
-                       (str/join "," (header-values vs))]))
+    (if (and (map? multi) (seq multi))
+      (into {}
+            (map (fn [[k vs]]
+                   (let [lk (str/lower-case (if (keyword? k) (name k) (str k)))
+                         sep (if (= "cookie" lk) "; " ",")]
+                     [lk (str/join sep (header-values vs))])))
             multi)
       (lower-headers (or (ev event "headers") {})))))
 
@@ -216,13 +224,22 @@
 
 (defn ring->apigw-v1
   "Convert a Ring response into an API Gateway REST API (payload 1.0)
-  response with both `headers` and `multiValueHeaders`."
+  response. Single-value headers appear in both `headers` and
+  `multiValueHeaders`; multi-value headers (such as multiple `Set-Cookie`
+  headers) appear only in `multiValueHeaders` so commas in header values are
+  never merged ambiguously."
   [{:keys [status headers body]}]
   (let [[body-str base64?] (response-body body)
-        hs (lower-headers headers)]
+        hs (lower-headers headers)
+        multi (into {} (map (fn [[k v]] [k (header-values v)])) hs)
+        single (into {}
+                     (keep (fn [[k vs]]
+                             (when (= 1 (count vs))
+                               [k (first vs)])))
+                     multi)]
     {"statusCode" (or status 200)
-     "headers" (into {} (map (fn [[k v]] [k (str/join "," (header-values v))])) hs)
-     "multiValueHeaders" (into {} (map (fn [[k v]] [k (header-values v)])) hs)
+     "headers" single
+     "multiValueHeaders" multi
      "body" body-str
      "isBase64Encoded" base64?}))
 
@@ -284,19 +301,40 @@
   [opts]
   (let [api-version (or (:api-version opts) :auto)
         margin (long (or (:deadline-margin-ms opts) 250))
-        base-opts (cond-> (dissoc opts :api-version :deadline-margin-ms)
-                    (nil? (:context-fn opts)) (assoc :context-fn claims-ctx))]
+        user-timeout (:timeout-ms opts)
+        user-timeout-fn (:timeout-ms-fn opts)
+        timeout-fn (fn [request]
+                     (let [dynamic (when (fn? user-timeout-fn) (user-timeout-fn request))
+                           configured (cond
+                                        (some? dynamic) dynamic
+                                        (some? (:grafir/timeout-ms request)) (:grafir/timeout-ms request)
+                                        :else user-timeout)
+                           deadline-ms (get-in request [:lambda/context :deadline-ms])]
+                       (if (and (some? configured) (<= (long configured) 0))
+                         (long configured)
+                         (remaining-timeout-ms deadline-ms configured margin))))
+        handler (http/ring-handler (cond-> (-> opts
+                                               (dissoc :api-version :deadline-margin-ms :timeout-ms)
+                                               (assoc :timeout-ms-fn timeout-fn))
+                                     (nil? (:context-fn opts)) (assoc :context-fn claims-ctx)))
+        bad-base64-response {:status 400
+                             :headers {"content-type" "application/json; charset=utf-8"}
+                             :body (json/write-str
+                                     {:errors [{:message "Malformed Base64 request body"
+                                                :extensions {:code "BAD_REQUEST"}}]})}]
     (fn lambda-handler
       ([event]
        (lambda-handler event nil))
       ([event lambda-ctx]
        (let [version (if (= :auto api-version) (event-version event) api-version)
-             request (cond-> (if (= :v1 version) (apigw-v1->ring event) (apigw-v2->ring event))
-                       (some? lambda-ctx) (assoc :lambda/context lambda-ctx))
-             timeout (remaining-timeout-ms (:deadline-ms lambda-ctx) (:timeout-ms opts) margin)
-             handler (http/ring-handler (cond-> base-opts
-                                          (some? timeout) (assoc :timeout-ms timeout)))
-             response (handler request)]
+             request (try
+                       (cond-> (if (= :v1 version) (apigw-v1->ring event) (apigw-v2->ring event))
+                         (some? lambda-ctx) (assoc :lambda/context lambda-ctx))
+                       (catch IllegalArgumentException _
+                         ::invalid-base64))
+             response (if (= ::invalid-base64 request)
+                        bad-base64-response
+                        (handler request))]
          (if (= :v1 version)
            (ring->apigw-v1 response)
            (ring->apigw-v2 response)))))))
@@ -352,6 +390,33 @@
   (URI/create (str "http://" api runtime-prefix path)))
 
 
+(defn- log-err!
+  [^String line ^Throwable t]
+  (let [sw (StringWriter.)]
+    (.write sw line)
+    (.write sw "\n")
+    (when t
+      (with-open [pw (PrintWriter. sw)]
+        (.printStackTrace t pw)))
+    (binding [*out* *err*]
+      (print (.toString sw))
+      (flush))))
+
+
+(defn- fatal-throwable?
+  [^Throwable t]
+  (or (instance? ThreadDeath t)
+      (and (instance? VirtualMachineError t)
+           (not (instance? StackOverflowError t)))))
+
+
+(defn- valid-request-id?
+  [s]
+  (and (string? s)
+       (not (str/blank? s))
+       (not (boolean (re-find #"[\s/?#\\]" s)))))
+
+
 (defn- post!
   [^HttpClient client api path ^String body headers]
   (let [builder (-> (HttpRequest/newBuilder (runtime-uri api path))
@@ -360,9 +425,12 @@
                     (.POST (HttpRequest$BodyPublishers/ofString body)))]
     (doseq [[k v] headers]
       (.header builder ^String k ^String v))
-    (let [req (.build builder)]
-      (with-runtime-retry
-        #(.statusCode ^HttpResponse (.send client req (HttpResponse$BodyHandlers/discarding)))))))
+    (let [req (.build builder)
+          status (long (with-runtime-retry
+                         #(.statusCode ^HttpResponse (.send client req (HttpResponse$BodyHandlers/discarding)))))]
+      (when-not (<= 200 status 299)
+        (log-err! (str "Lambda Runtime API POST " path " returned HTTP " status) nil))
+      status)))
 
 
 (defn- header
@@ -382,11 +450,16 @@
                 (.GET)
                 (.build))
         ^HttpResponse resp (with-runtime-retry #(.send client req (HttpResponse$BodyHandlers/ofString)))
-        deadline (header resp "Lambda-Runtime-Deadline-Ms")]
-    (when-not (= 200 (.statusCode resp))
-      (throw (ex-info "Lambda Runtime API /invocation/next failed" {:status (.statusCode resp)})))
-    {:request-id (header resp "Lambda-Runtime-Aws-Request-Id")
-     :deadline-ms (when deadline (Long/parseLong deadline))
+        status (.statusCode resp)
+        request-id (header resp "Lambda-Runtime-Aws-Request-Id")
+        deadline (some-> (header resp "Lambda-Runtime-Deadline-Ms") str/trim parse-long)]
+    (when-not (= 200 status)
+      (throw (ex-info "Lambda Runtime API /invocation/next failed" {:status status})))
+    (when-not (valid-request-id? request-id)
+      (throw (ex-info "Lambda Runtime API /invocation/next returned an empty or invalid request ID"
+                      {:request-id request-id})))
+    {:request-id request-id
+     :deadline-ms deadline
      :function-arn (header resp "Lambda-Runtime-Invoked-Function-Arn")
      :trace-id (header resp "Lambda-Runtime-Trace-Id")
      :body (str (.body resp))}))
@@ -415,29 +488,89 @@
   execution environment was frozen. HTTP status responses and timeouts are
   never retried."
   [{:keys [handler init runtime-api max-invocations http-client]}]
+  (when-not (or (ifn? handler) (ifn? init))
+    (throw (ex-info "run-runtime-loop! requires a callable :handler or :init"
+                    {:grafir/error :invalid-lambda-runtime-opts
+                     :handler handler
+                     :init init})))
   (let [api (or runtime-api (System/getenv "AWS_LAMBDA_RUNTIME_API")
-                (throw (ex-info "AWS_LAMBDA_RUNTIME_API is not set" {})))
+                (throw (ex-info "AWS_LAMBDA_RUNTIME_API is not set"
+                                {:grafir/error :missing-lambda-runtime-api})))
         client (or http-client (runtime-client))
-        handler (or handler
-                    (try
-                      (init)
-                      (catch Throwable t
-                        (post! client api "/init/error" (error-body t)
-                               {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
-                        nil)))]
+        handler (if (ifn? handler)
+                  handler
+                  (try
+                    (init)
+                    (catch InterruptedException _
+                      (.interrupt (Thread/currentThread))
+                      nil)
+                    (catch Throwable t
+                      (log-err! (str "Lambda runtime init failed: "
+                                     (or (.getMessage t) (.getName (class t))))
+                                t)
+                      (if (fatal-throwable? t)
+                        (do
+                          (try
+                            (post! client api "/init/error" (error-body t)
+                                   {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
+                            (catch Throwable _ nil))
+                          (throw t))
+                        (do
+                          (post! client api "/init/error" (error-body t)
+                                 {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
+                          nil)))))]
     (if (nil? handler)
       0
       (loop [n 0]
-        (if (and max-invocations (>= n (long max-invocations)))
+        (if (or (.isInterrupted (Thread/currentThread))
+                (and max-invocations (>= n (long max-invocations))))
           n
-          (let [{:keys [request-id body] :as inv} (next-invocation client api)
-                lambda-ctx (dissoc inv :body)
-                outcome (try
-                          {:ok (json/write-str (handler (json/read-str body) lambda-ctx))}
-                          (catch Throwable t
-                            {:error t}))]
-            (if (contains? outcome :ok)
-              (post! client api (str "/invocation/" request-id "/response") (:ok outcome) nil)
-              (post! client api (str "/invocation/" request-id "/error") (error-body (:error outcome))
-                     {"Lambda-Runtime-Function-Error-Type" "Unhandled"}))
-            (recur (inc n))))))))
+          (let [inv (try
+                      (next-invocation client api)
+                      (catch InterruptedException _
+                        (.interrupt (Thread/currentThread))
+                        ::interrupted))]
+            (if (= ::interrupted inv)
+              n
+              (let [{:keys [request-id body]} inv
+                    lambda-ctx (dissoc inv :body)
+                    outcome (try
+                              {:ok (json/write-str (handler (json/read-str body) lambda-ctx))}
+                              (catch InterruptedException e
+                                (.interrupt (Thread/currentThread))
+                                {:interrupted e})
+                              (catch Throwable t
+                                {:error t}))]
+                (cond
+                  (contains? outcome :interrupted)
+                  n
+
+                  (contains? outcome :ok)
+                  (let [posted? (try
+                                  (post! client api (str "/invocation/" request-id "/response") (:ok outcome) nil)
+                                  true
+                                  (catch InterruptedException _
+                                    (.interrupt (Thread/currentThread))
+                                    false))]
+                    (if posted? (recur (inc n)) n))
+
+                  :else
+                  (let [^Throwable err (:error outcome)]
+                    (log-err! (str "Lambda invocation " request-id " failed: "
+                                   (or (.getMessage err) (.getName (class err))))
+                              err)
+                    (if (fatal-throwable? err)
+                      (do
+                        (try
+                          (post! client api (str "/invocation/" request-id "/error") (error-body err)
+                                 {"Lambda-Runtime-Function-Error-Type" "Unhandled"})
+                          (catch Throwable _ nil))
+                        (throw err))
+                      (let [posted? (try
+                                      (post! client api (str "/invocation/" request-id "/error") (error-body err)
+                                             {"Lambda-Runtime-Function-Error-Type" "Unhandled"})
+                                      true
+                                      (catch InterruptedException _
+                                        (.interrupt (Thread/currentThread))
+                                        false))]
+                        (if posted? (recur (inc n)) n)))))))))))))
