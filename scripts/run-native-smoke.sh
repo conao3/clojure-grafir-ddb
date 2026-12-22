@@ -26,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 now_ms() {
-  date +%s%3N
+  python3 -c 'import time; print(time.time_ns() // 1_000_000)'
 }
 
 # 1. AOT-compile the entrypoint and every namespace it loads. Direct linking
@@ -51,7 +51,7 @@ echo "AOT compile: $(($(now_ms) - t0)) ms"
 #    configuration is needed: all interop is type-hinted and nothing is loaded
 #    from the classpath at run time. `--no-fallback` is omitted because GraalVM
 #    25 always builds a standalone image and warns that the option is ignored.
-BUILD_TIME_PACKAGES=$(cd "$BUILD/classes" && find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | paste -sd, -)
+BUILD_TIME_PACKAGES=$(python3 -c 'import os, sys; print(",".join(sorted(e.name for e in os.scandir(sys.argv[1]) if e.is_dir())))' "$BUILD/classes")
 echo "initialize at build time: $BUILD_TIME_PACKAGES"
 t0=$(now_ms)
 "$NATIVE_IMAGE" \
@@ -61,7 +61,7 @@ t0=$(now_ms)
   -o "$BUILD/grafir-ddb-smoke" \
   grafir.ddb.smoke_main
 BUILD_MS=$(($(now_ms) - t0))
-SIZE=$(stat -c %s "$BUILD/grafir-ddb-smoke")
+SIZE=$(wc -c <"$BUILD/grafir-ddb-smoke" | tr -d '[:space:]')
 echo "native-image build: ${BUILD_MS} ms, binary $((SIZE / 1024 / 1024)) MiB (${SIZE} bytes)"
 
 run_smoke() {

@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -33,3 +33,41 @@ jobs:
         run: nix develop -c make check
       - name: Verify Clojars JAR and POM artifacts
         run: nix develop -c make jar
+
+  audit:
+    name: make audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check whether Lean or audit inputs changed
+        id: changes
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$base" HEAD -- lean audit flake.nix flake.lock Makefile .github/workflows/ci.yml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: cachix/install-nix-action@v32.1.1
+        if: steps.changes.outputs.run == 'true'
+      - uses: actions/cache@v6.1.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          path: |
+            lean/.lake/build
+            audit/.lake
+          key: grafir-ddb-audit-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/**', 'audit/lakefile.toml', 'audit/lake-manifest.json', 'audit/lean-toolchain', 'audit/**/*.lean') }}
+          restore-keys: |
+            grafir-ddb-audit-${{ runner.os }}-
+      - name: Run Lean mutation audit
+        if: steps.changes.outputs.run == 'true'
+        run: nix develop -c make audit
