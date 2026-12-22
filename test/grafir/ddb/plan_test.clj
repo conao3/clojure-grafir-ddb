@@ -7,7 +7,8 @@
     [grafir.core :as grafir]
     [grafir.ddb.codec :as codec]
     [grafir.ddb.core :as grafir-ddb]
-    [grafir.ddb.fixtures :as fx]))
+    [grafir.ddb.fixtures :as fx]
+    [grafir.ddb.plan :as ddb-plan]))
 
 
 (def ^:private compiled
@@ -46,8 +47,9 @@
 
 (defn- projected
   [request]
-  (let [names (get request "ExpressionAttributeNames")]
-    (set (map #(get names %) (str/split (get request "ProjectionExpression") #", ")))))
+  (when-let [pe (get request "ProjectionExpression")]
+    (let [names (get request "ExpressionAttributeNames")]
+      (set (map #(get names %) (str/split pe #", "))))))
 
 
 (defn- thrown-data
@@ -348,3 +350,253 @@
 (deftest explain-is-deterministic
   (let [q "{ notes(status: \"open\", filter: {title: {contains: \"x\"}}) { id name author { name } } }"]
     (is (= (steps q member) (steps q member)))))
+
+
+;; ---------------------------------------------------------------------------
+;; Wave 1 regression and boundary tests
+;; ---------------------------------------------------------------------------
+
+(deftest reserved-arguments-cannot-be-remapped
+  (doseq [[label field-def]
+          [["pk template" {:type [:list :Note]
+                           :args {:limit {:type :Int}}
+                           :ddb/pk [:prefix "U#" :arg/limit]}]
+           ["sk template" {:type [:list :Note]
+                           :args {:after {:type :String}}
+                           :ddb/pk [:prefix "U#" :ctx/sub]
+                           :ddb/sk [:prefix "NOTE#" :arg/after]}]
+           [":ddb/args" {:type [:list :Note]
+                         :args {:cursor {:type :String}}
+                         :ddb/pk [:prefix "U#" :ctx/sub]
+                         :ddb/args {:cursor :=}}]
+           [":ddb/row-authz" {:type [:list :Note]
+                              :args {:sortDir {:type :String}}
+                              :ddb/pk [:prefix "U#" :ctx/sub]
+                              :ddb/row-authz [:= :status :arg/sortDir]}]]]
+    (testing label
+      (let [d (thrown-data #(compile-with-query-field field-def))]
+        (is (= :reserved-ddb-arg (:grafir/error d)))))))
+
+
+(deftest non-integer-limit-is-rejected
+  (let [note-def (get-in @compiled [:types :Note])
+        field-def (get-in @compiled [:types :Query :fields :notes])]
+    (doseq [bad ["10" 1.5 false 0 -2]]
+      (let [d (thrown-data #(ddb-plan/plan-step
+                              {}
+                              {:field-def field-def
+                               :target-type-def note-def
+                               :all-types (:types @compiled)
+                               :selection [{:field-name :id}]
+                               :ctx member
+                               :args {:limit bad}
+                               :parent-type :Query
+                               :field :notes}))]
+        (is (= :invalid-limit (:grafir/error d)) (pr-str bad))
+        (is (true? (:grafir/public? d)))))))
+
+
+(deftest masked-key-and-guarded-cursor-checks
+  (testing "literal sort key or partition key over a masked field is rejected without :arg/*"
+    (let [schema (-> (fx/schema-def)
+                     (assoc-in [:types :Query :fields :secretSkNotes]
+                               {:type [:list :Note]
+                                :auth [:authenticated]
+                                :adapter :ddb
+                                :ddb/pk [:prefix "U#" :ctx/sub]
+                                :ddb/sk-attr :secret
+                                :ddb/sk [:begins-with "s-"]})
+                     (assoc-in [:types :Query :fields :secretPkNotes]
+                               {:type [:list :Note]
+                                :auth [:authenticated]
+                                :adapter :ddb
+                                :ddb/pk-attr :secret
+                                :ddb/pk "s-1"})
+                     grafir/compile-schema)]
+      (is (= :masked-column-in-filter
+             (:grafir/error (thrown-data #(grafir/explain schema "{ secretSkNotes { id } }" {:ctx member})))))
+      (is (= :masked-column-in-filter
+             (:grafir/error (thrown-data #(grafir/explain schema "{ secretPkNotes { id } }" {:ctx member})))))
+      (is (some? (grafir/explain schema "{ secretSkNotes { id } }" {:ctx admin})))
+      (is (some? (grafir/explain schema "{ secretPkNotes { id } }" {:ctx admin})))))
+  (testing "connection cursors reject :on-deny :error guarded attributes unless statically allowed"
+    (let [schema (-> (fx/schema-def)
+                     (assoc-in [:types :Note :fields :internalGsiSk]
+                               {:type :String
+                                :ddb/attr :gsi1sk
+                                :auth [:role :admin]})
+                     grafir/compile-schema)]
+      (is (= :masked-column-in-cursor
+             (:grafir/error (thrown-data #(grafir/explain schema
+                                                          "{ orgNotesPage(first: 2) { edges { cursor } } }"
+                                                          {:ctx member})))))
+      (is (some? (grafir/explain schema
+                                 "{ orgNotesPage(first: 2) { edges { cursor } } }"
+                                 {:ctx admin}))))))
+
+
+(deftest gsi-filter-allows-base-table-keys-and-row-authz-bounds-in
+  (testing "GSI Query can filter base table pk/sk while still rejecting GSI key attrs"
+    (let [ok-schema (-> (fx/schema-def)
+                        (assoc-in [:types :Query :fields :gsiWithBaseSk]
+                                  {:type [:list :Note]
+                                   :auth [:authenticated]
+                                   :args {:baseSk {:type :String}}
+                                   :adapter :ddb
+                                   :ddb/index "gsi1"
+                                   :ddb/pk-attr :gsi1pk
+                                   :ddb/sk-attr :gsi1sk
+                                   :ddb/pk "ORG#o1"
+                                   :ddb/sk [:begins-with "NOTE#"]
+                                   :ddb/args {:baseSk {:attr :sk :op :begins-with}}})
+                        grafir/compile-schema)
+          req (:ddb/request (first (:plan/steps (grafir/explain ok-schema
+                                                                "{ gsiWithBaseSk(baseSk: \"NOTE#00\") { id } }"
+                                                                {:ctx member}))))]
+      (is (str/includes? (get req "FilterExpression") "begins_with("))
+      (is (contains? (set (vals (get req "ExpressionAttributeNames"))) "sk")))
+    (let [bad-schema (-> (fx/schema-def)
+                         (assoc-in [:types :Query :fields :gsiBadFilter]
+                                   {:type [:list :Note]
+                                    :auth [:authenticated]
+                                    :args {:gsk {:type :String}}
+                                    :adapter :ddb
+                                    :ddb/index "gsi1"
+                                    :ddb/pk-attr :gsi1pk
+                                    :ddb/sk-attr :gsi1sk
+                                    :ddb/pk "ORG#o1"
+                                    :ddb/args {:gsk {:attr :gsi1sk :op :=}}})
+                         grafir/compile-schema)]
+      (is (= :ddb-key-attr-in-filter
+             (:grafir/error (thrown-data #(grafir/explain bad-schema
+                                                          "{ gsiBadFilter(gsk: \"NOTE#1\") { id } }"
+                                                          {:ctx member})))))))
+  (testing "row-authz :in enforces :ddb/max-in-values"
+    (let [ctx-many (assoc member :org-ids (mapv #(str "o" %) (range 101)))
+          d (thrown-data #(steps "{ orgNotes(orgId: \"o1\") { id } }" ctx-many))]
+      (is (= :ddb-max-in-exceeded (:grafir/error d)))
+      (is (nil? (:grafir/public? d))))
+    (let [arg-schema (-> (fx/schema-def)
+                         (assoc-in [:types :Query :fields :notesByOrgs]
+                                   {:type [:list :Note]
+                                    :auth [:authenticated]
+                                    :args {:orgs {:type [:list [:non-null :String]]}}
+                                    :adapter :ddb
+                                    :ddb/max-in-values 3
+                                    :ddb/pk [:prefix "U#" :ctx/sub]
+                                    :ddb/row-authz [:in :org_id :arg/orgs]})
+                         grafir/compile-schema)
+          d (thrown-data #(grafir/explain arg-schema
+                                          "query($o: [String!]) { notesByOrgs(orgs: $o) { id } }"
+                                          {:ctx member :variables {:o ["a" "b" "c" "d"]}}))]
+      (is (= :invalid-filter (:grafir/error d)))
+      (is (true? (:grafir/public? d))))))
+
+
+(deftest diagnostic-ex-data-and-cursor-reasons
+  (testing "compile-time schema errors carry structured ex-data"
+    (doseq [[expected-err field-def]
+            [[:invalid-connection-type {:type :NoteConnection
+                                        :ddb/connection? "yes"
+                                        :ddb/pk [:prefix "U#" :ctx/sub]}]
+             [:invalid-ddb-filter {:type :Note
+                                   :args {:status {:type :String}}
+                                   :ddb/op :get-item
+                                   :ddb/pk [:prefix "U#" :ctx/sub]
+                                   :ddb/sk "PROFILE"
+                                   :ddb/args {:status :=}}]
+             [:invalid-ddb-filter {:type :Note
+                                   :args {:filter {:type :NoteFilter}}
+                                   :ddb/op :get-item
+                                   :ddb/pk [:prefix "U#" :ctx/sub]
+                                   :ddb/sk "PROFILE"
+                                   :ddb/filters {:title #{:=}}}]
+             [:invalid-ddb-capacity-mode {:type [:list :Note]
+                                          :ddb/return-consumed-capacity :bogus
+                                          :ddb/pk [:prefix "U#" :ctx/sub]}]
+             [:invalid-ddb-scan-forward {:type [:list :Note]
+                                         :ddb/scan-forward "asc"
+                                         :ddb/pk [:prefix "U#" :ctx/sub]}]
+             [:invalid-ddb-json-attr {:type :String
+                                      :ddb/json? "yes"}]]]
+      (let [d (thrown-data #(compile-with-query-field field-def))]
+        (is (= expected-err (:grafir/error d)) (pr-str field-def)))))
+  (testing "cursor validation records private :ddb/cursor-reason without leaking it to extensions"
+    (let [q "query($after: String) { notesPage(first: 2, after: $after) { edges { cursor } } }"]
+      (doseq [[expected-reason cursor-map]
+              [[:pk-mismatch {"pk" {"S" "U#other"} "sk" {"S" "NOTE#1"}}]
+               [:unexpected-attr {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#1"} "extra" {"S" "x"}}]
+               [:missing-required-attr {"pk" {"S" "U#u-1"}}]
+               [:key-type-mismatch {"pk" {"S" "U#u-1"} "sk" {"N" "1"}}]]]
+        (let [c (codec/encode-cursor cursor-map)
+              d (thrown-data #(steps q member {:after c}))
+              res (grafir/execute @compiled q {:ctx member :variables {:after c}})]
+          (is (= expected-reason (:ddb/cursor-reason d)))
+          (is (= {:code "BAD_USER_INPUT"} (get-in res [:errors 0 :extensions]))))))))
+
+
+(deftest numeric-keys-and-consistent-read-plans
+  (let [schema (grafir/compile-schema
+                 {:adapters {:ddb (grafir-ddb/adapter)}
+                  :auth-mode :strict
+                  :types (merge
+                           (select-keys fx/connection-types [:PageInfo])
+                           {:EventEdge {:fields {:node {:type [:non-null :Event]}
+                                                 :cursor {:type [:non-null :String]}}}
+                            :EventConnection {:fields {:edges {:type [:non-null [:list [:non-null :EventEdge]]]}
+                                                       :pageInfo {:type [:non-null :PageInfo]}}}
+                            :Shard {:adapter :ddb
+                                    :ddb/table "events-num"
+                                    :ddb/pk-attr :shard_id
+                                    :fields {:shardId {:type [:non-null :Int] :ddb/attr :shard_id}
+                                             :label {:type :String}}}
+                            :Event {:adapter :ddb
+                                    :ddb/table "events-num"
+                                    :ddb/pk-attr :tenant_id
+                                    :ddb/sk-attr :seq_no
+                                    :fields {:seqNo {:type [:non-null :Int] :ddb/attr :seq_no}
+                                             :shardId {:type :Int :ddb/attr :shard_id}
+                                             :shard {:type :Shard
+                                                     :ddb/pk-attr :shard_id
+                                                     :ddb/pk-type :N
+                                                     :ddb/consistent-read? true
+                                                     :ddb/pk :parent/shardId}}}
+                            :Query {:fields {:event {:type :Event
+                                                     :auth [:authenticated]
+                                                     :args {:tenant {:type [:non-null :Int]}
+                                                            :seq {:type [:non-null :String]}}
+                                                     :adapter :ddb
+                                                     :ddb/pk-type :N
+                                                     :ddb/sk-type :N
+                                                     :ddb/consistent-read? true
+                                                     :ddb/pk :arg/tenant
+                                                     :ddb/sk :arg/seq}
+                                             :eventsPage {:type [:non-null :EventConnection]
+                                                          :auth [:authenticated]
+                                                          :args {:tenant {:type [:non-null :Int]}
+                                                                 :first {:type :Int}
+                                                                 :after {:type :String}}
+                                                          :adapter :ddb
+                                                          :ddb/connection? true
+                                                          :ddb/pk-type :N
+                                                          :ddb/sk-type :N
+                                                          :ddb/consistent-read? true
+                                                          :ddb/pk :arg/tenant
+                                                          :ddb/sk [:>= 0]}}}})})
+        [get-step batch-step] (:plan/steps (grafir/explain schema
+                                                           "{ event(tenant: 7, seq: \"42.0\") { seqNo shard { label } } }"
+                                                           {:ctx member}))
+        page-cursor (codec/encode-cursor {"tenant_id" {"N" "7"} "seq_no" {"N" "10"}})
+        page-step (first (:plan/steps (grafir/explain schema
+                                                      "query($a: String) { eventsPage(tenant: 7, first: 5, after: $a) { edges { node { seqNo } } } }"
+                                                      {:ctx member :variables {:a page-cursor}})))]
+    (is (= {"tenant_id" {"N" "7"} "seq_no" {"N" "42"}} (get-in get-step [:ddb/request "Key"])))
+    (is (true? (get-in get-step [:ddb/request "ConsistentRead"])))
+    (is (= :ddb/batch-get (:step/kind batch-step)))
+    (is (true? (get-in batch-step [:ddb/request "ConsistentRead"])))
+    (is (= {:pk-attr "shard_id" :pk-type :N :pk [{:parent :shard_id}]} (:ddb/key-template batch-step)))
+    (is (true? (get-in page-step [:ddb/request "ConsistentRead"])))
+    (is (= {"tenant_id" {"N" "7"} "seq_no" {"N" "10"}} (get-in page-step [:ddb/request "ExclusiveStartKey"])))
+    (doseq [bad ["not-a-number" "1e126" "123456789012345678901234567890123456789"]]
+      (let [res (grafir/execute schema (str "{ event(tenant: 7, seq: \"" bad "\") { seqNo } }") {:ctx member})]
+        (is (= "BAD_USER_INPUT" (get-in res [:errors 0 :extensions :code])) bad)))))

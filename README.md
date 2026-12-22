@@ -100,7 +100,7 @@ responses with unprocessed keys. This does not change GraphQL results.
 ## Installation (`deps.edn`)
 
 ```clojure
-{:deps {io.github.conao3/grafir     {:mvn/version "0.3.0"}
+{:deps {io.github.conao3/grafir     {:mvn/version "0.3.1"}
         io.github.conao3/grafir-ddb {:mvn/version "0.1.1"}}}
 ```
 

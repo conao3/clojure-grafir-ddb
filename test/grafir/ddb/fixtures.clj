@@ -17,6 +17,7 @@
 
 
 (def table "app-main")
+(def num-table "app-num")
 
 
 (def connection-types
@@ -27,7 +28,11 @@
    :NoteEdge {:fields {:node {:type [:non-null :Note]}
                        :cursor {:type [:non-null :String]}}}
    :NoteConnection {:fields {:edges {:type [:non-null [:list [:non-null :NoteEdge]]]}
-                             :pageInfo {:type [:non-null :PageInfo]}}}})
+                             :pageInfo {:type [:non-null :PageInfo]}}}
+   :MetricEdge {:fields {:node {:type [:non-null :Metric]}
+                         :cursor {:type [:non-null :String]}}}
+   :MetricConnection {:fields {:edges {:type [:non-null [:list [:non-null :MetricEdge]]]}
+                               :pageInfo {:type [:non-null :PageInfo]}}}})
 
 
 (defn schema-def
@@ -66,6 +71,7 @@
                        :name {:type :String}
                        :status {:type :String}
                        :data {:type :String}
+                       :tag {:type :String}
                        :rank {:type :Int}
                        :createdAt {:type :String :ddb/attr :created_at}
                        :secret {:type :String :auth [:role :admin] :on-deny :mask}
@@ -105,6 +111,7 @@
                         :ddb/filters {:title #{:begins-with :contains :=}
                                       :name #{:=}
                                       :secret #{:=}
+                                      :tag #{:= :!= :is-null :exists}
                                       :rank #{:> :< :in}}}
                 :noteRange {:type [:list :Note]
                             :auth [:authenticated]
@@ -165,6 +172,44 @@
                                     :ddb/pk [:prefix "U#" :ctx/sub]
                                     :ddb/sk [:begins-with "NOTE#"]
                                     :ddb/args {:status :=}}
+                :meConsistent {:type :User
+                               :auth [:authenticated]
+                               :adapter :ddb
+                               :ddb/consistent-read? true
+                               :ddb/pk [:prefix "U#" :ctx/sub]
+                               :ddb/sk "PROFILE"}
+                :notesSparsePage {:type [:non-null :NoteConnection]
+                                  :auth [:authenticated]
+                                  :args {:first {:type :Int}
+                                         :after {:type :String}
+                                         :tag {:type :String}}
+                                  :adapter :ddb
+                                  :ddb/connection? true
+                                  :ddb/max-pages 2
+                                  :ddb/pk [:prefix "U#" :ctx/sub]
+                                  :ddb/sk [:begins-with "NOTE#"]
+                                  :ddb/args {:tag :=}}
+                :metric {:type :Metric
+                         :auth [:authenticated]
+                         :args {:tenant {:type [:non-null :Int]}
+                                :seq {:type [:non-null :String]}}
+                         :adapter :ddb
+                         :ddb/pk-type :N
+                         :ddb/sk-type :N
+                         :ddb/consistent-read? true
+                         :ddb/pk :arg/tenant
+                         :ddb/sk :arg/seq}
+                :metricsPage {:type [:non-null :MetricConnection]
+                              :auth [:authenticated]
+                              :args {:tenant {:type [:non-null :Int]}
+                                     :first {:type :Int}
+                                     :after {:type :String}}
+                              :adapter :ddb
+                              :ddb/connection? true
+                              :ddb/pk-type :N
+                              :ddb/sk-type :N
+                              :ddb/pk :arg/tenant
+                              :ddb/sk [:>= 0]}
                 :missingTable {:type :User
                                :auth [:authenticated]
                                :adapter :ddb
@@ -187,15 +232,38 @@
                                                               {"TableName" table
                                                                "Item" (codec/encode-item item)})
                                              item))}}}
+       :Shard {:adapter :ddb
+               :ddb/table num-table
+               :ddb/pk-attr :pk_num
+               :ddb/sk-attr :sk_num
+               :fields {:shardId {:type [:non-null :Int] :ddb/attr :pk_num}
+                        :label {:type :String}}}
+       :Metric {:adapter :ddb
+                :ddb/table num-table
+                :ddb/pk-attr :pk_num
+                :ddb/sk-attr :sk_num
+                :fields {:tenant {:type [:non-null :Int] :ddb/attr :pk_num}
+                         :seq {:type [:non-null :Int] :ddb/attr :sk_num}
+                         :shardId {:type :Int :ddb/attr :shard_id}
+                         :value {:type :String}
+                         :shard {:type :Shard
+                                 :ddb/pk-type :N
+                                 :ddb/sk-type :N
+                                 :ddb/pk :parent/shardId
+                                 :ddb/sk 0}}}
        :NoteFilter {:kind :input-object
                     :fields {:title {:type :StringFilter}
                              :name {:type :StringFilter}
                              :secret {:type :StringFilter}
+                             :tag {:type :StringFilter}
                              :rank {:type :IntFilter}}}
        :StringFilter {:kind :input-object
                       :fields {:eq {:type :String}
+                               :ne {:type :String}
                                :beginsWith {:type :String}
-                               :contains {:type :String}}}
+                               :contains {:type :String}
+                               :isNull {:type :Boolean}
+                               :exists {:type :Boolean}}}
        :IntFilter {:kind :input-object
                    :fields {:gt {:type :Int}
                             :lt {:type :Int}

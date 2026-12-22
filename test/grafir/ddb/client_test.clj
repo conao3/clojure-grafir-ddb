@@ -5,8 +5,12 @@
     [clojure.data.json :as json]
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [grafir.core :as grafir]
     [grafir.ddb.client :as client]
-    [grafir.ddb.closing-peer :as peer])
+    [grafir.ddb.closing-peer :as peer]
+    [grafir.ddb.codec :as codec]
+    [grafir.ddb.core :as grafir-ddb]
+    [grafir.ddb.fixtures :as fx])
   (:import
     (com.sun.net.httpserver
       HttpExchange
@@ -14,6 +18,10 @@
       HttpServer)
     (java.net
       InetSocketAddress)
+    (java.net.http
+      HttpClient
+      HttpConnectTimeoutException
+      HttpResponse)
     (java.nio.charset
       StandardCharsets)))
 
@@ -214,3 +222,132 @@
           (finally
             (client/close! c)
             (peer/stop p)))))))
+
+
+(deftest client-close-lifecycle
+  (testing "close! closes an internally owned HttpClient and is idempotent"
+    (let [c (client/make-client {:endpoint "http://127.0.0.1:8000"})]
+      (is (true? (:owns-http-client? c)))
+      (is (nil? (client/close! c)))
+      (is (nil? (client/close! c)))))
+  (testing "close! leaves an externally supplied :http-client open"
+    (let [shared (HttpClient/newHttpClient)]
+      (try
+        (let [[res _] (with-server (fn [_ _] [200 {"Item" {"pk" {"S" "ok"}}}])
+                        (fn [base]
+                          (let [c1 (client/make-client {:endpoint (:endpoint base)
+                                                        :region "us-east-1"
+                                                        :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                                        :http-client shared})
+                                c2 (client/make-client {:endpoint (:endpoint base)
+                                                        :region "us-east-1"
+                                                        :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                                        :http-client shared})]
+                            (is (false? (:owns-http-client? c1)))
+                            (client/close! c1)
+                            (client/get-item c2 {"TableName" "t" "Key" {"pk" {"S" "ok"}}}))))]
+          (is (= {"Item" {"pk" {"S" "ok"}}} res)))
+        (finally
+          (.close shared))))))
+
+
+(deftest transient-invalid-response-and-connect-timeout-retry
+  (testing "a transient malformed HTTP 200 response is retried within budget"
+    (let [[res reqs] (with-server (fn [_ n]
+                                    (if (zero? (long n))
+                                      [200 ["not-a-map"]]
+                                      [200 {"Items" [{"pk" {"S" "1"}}]}]))
+                       #(client/query % {"TableName" "t"}))]
+      (is (= {"Items" [{"pk" {"S" "1"}}]} res))
+      (is (= 2 (count reqs)))))
+  (testing "HttpConnectTimeoutException is retried while budget remains"
+    (let [attempts (atom 0)
+          ok-resp (reify HttpResponse
+                    (statusCode [_] 200)
+
+                    (body [_] "{\"Item\":{\"pk\":{\"S\":\"ok\"}}}"))
+          hc (proxy [HttpClient] []
+               (send
+                 [_ _]
+                 (if (= 1 (swap! attempts inc))
+                   (throw (HttpConnectTimeoutException. "connect timed out"))
+                   ok-resp)))
+          c (client/make-client {:endpoint "http://127.0.0.1:8000"
+                                 :region "us-east-1"
+                                 :credentials {:access-key-id "AKID" :secret-access-key "SECRET"}
+                                 :http-client hc
+                                 :base-backoff-ms 1
+                                 :timeout-ms 2000})]
+      (is (= {"Item" {"pk" {"S" "ok"}}}
+             (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "ok"}}})))
+      (is (= 2 @attempts)))))
+
+
+(deftest credential-failures-are-masked-as-ddb-errors
+  (doseq [creds [(fn [] nil)
+                 (fn [] (throw (RuntimeException. "sts vault offline")))
+                 {:access-key-id "AKID\r\n" :secret-access-key "SECRET"}]]
+    (let [c (client/make-client {:endpoint "http://127.0.0.1:8000"
+                                 :region "us-east-1"
+                                 :credentials creds})]
+      (try
+        (let [e (try (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "a"}}}) nil
+                     (catch clojure.lang.ExceptionInfo ex ex))]
+          (is (some? e))
+          (is (= "Database query failed" (ex-message e)))
+          (is (= {:grafir/error :ddb-error
+                  :grafir/error-kind :database
+                  :operation "GetItem"
+                  :error-type "Credentials"}
+                 (select-keys (ex-data e) [:grafir/error :grafir/error-kind :operation :error-type])))
+          (is (some? (ex-cause e))))
+        (finally
+          (client/close! c))))))
+
+
+(deftest unfiltered-page-cap-and-start-cursor-authz-boundary
+  (testing "unfiltered Query bounds runaway LastEvaluatedKey loops by page-cap instead of want + 1"
+    (let [[res reqs] (with-server
+                       (fn [_ _]
+                         [200 {"Items" []
+                               "LastEvaluatedKey" {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0001"}}}])
+                       (fn [c]
+                         (let [schema (fx/compile-schema {:adapter (grafir-ddb/adapter {:client c})})]
+                           (grafir/execute schema "{ notes(limit: 50) { id } }" {:ctx {:sub "u-1"}}))))]
+      (is (= {:data {:notes []}} res))
+      (is (= 5 (count reqs)))))
+  (testing "startCursor uses the first authorized edge rather than an unauthorized leading item"
+    (let [raw-denied {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0001"}
+                      "gsi1pk" {"S" "ORG#shared"} "gsi1sk" {"S" "NOTE#0001"}
+                      "note_id" {"S" "0001"} "title" {"S" "Denied"} "org_id" {"S" "o-other"}}
+          raw-allowed {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0002"}
+                       "gsi1pk" {"S" "ORG#shared"} "gsi1sk" {"S" "NOTE#0002"}
+                       "note_id" {"S" "0002"} "title" {"S" "Allowed"} "org_id" {"S" "o1"}}
+          schema-fn (fn [c]
+                      (grafir/compile-schema
+                        (assoc-in (fx/schema-def {:adapter (grafir-ddb/adapter {:client c})})
+                                  [:types :Query :fields :orgNotesPage :ddb/row-authz]
+                                  [:in :org_id :ctx/org-ids])))
+          q "{ orgNotesPage(first: 2) { edges { cursor node { id } } pageInfo { startCursor endCursor } } }"
+          [res _] (with-server
+                    (fn [_ _] [200 {"Items" [raw-denied raw-allowed]}])
+                    (fn [c] (grafir/execute (schema-fn c) q {:ctx {:sub "u-1" :org-ids ["o1"]}})))
+          conn (get-in res [:data :orgNotesPage])]
+      (is (= ["0002"] (mapv #(get-in % [:node :id]) (:edges conn))))
+      (is (= (get-in conn [:edges 0 :cursor]) (get-in conn [:pageInfo :startCursor])))
+      (is (= "NOTE#0002" (get-in (codec/decode-cursor (get-in conn [:pageInfo :startCursor])) ["sk" "S"]))))
+    (testing "when every returned item on the page fails residual row-authz, startCursor is nil"
+      (let [raw-denied {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0001"}
+                        "gsi1pk" {"S" "ORG#shared"} "gsi1sk" {"S" "NOTE#0001"}
+                        "note_id" {"S" "0001"} "title" {"S" "Denied"} "org_id" {"S" "o-other"}}
+            q "{ orgNotesPage(first: 2) { edges { cursor } pageInfo { startCursor endCursor } } }"
+            [res _] (with-server
+                      (fn [_ _] [200 {"Items" [raw-denied]}])
+                      (fn [c]
+                        (let [s (grafir/compile-schema
+                                  (assoc-in (fx/schema-def {:adapter (grafir-ddb/adapter {:client c})})
+                                            [:types :Query :fields :orgNotesPage :ddb/row-authz]
+                                            [:in :org_id :ctx/org-ids]))]
+                          (grafir/execute s q {:ctx {:sub "u-1" :org-ids ["o1"]}}))))]
+        (is (= [] (get-in res [:data :orgNotesPage :edges])))
+        (is (nil? (get-in res [:data :orgNotesPage :pageInfo :startCursor])))))))

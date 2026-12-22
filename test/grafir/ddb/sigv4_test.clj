@@ -127,3 +127,37 @@
                      :region "us-east-1" :service "dynamodb" :instant instant})))
   (is (= {:access-key-id "a" :secret-access-key "b"}
          (sigv4/resolve-credentials (fn [] {:access-key-id "a" :secret-access-key "b"})))))
+
+
+(deftest control-chars-and-dot-segment-uris
+  (testing "dot segments at the end of a path preserve directory trailing slashes"
+    (doseq [[input expected] [["/a/b/." "/a/b/"]
+                              ["/a/b/.." "/a/"]
+                              ["/a/.." "/"]
+                              ["/." "/"]]]
+      (is (= expected
+             (-> (sigv4/canonical-request {:method "POST"
+                                           :path input
+                                           :headers {"host" "example.com"}
+                                           :body ""})
+                 :canonical-request
+                 str/split-lines
+                 second))
+          input)))
+  (testing "CR/LF control characters and invalid access-key-id delimiters are rejected"
+    (doseq [bad-creds [{:access-key-id "AKID\r\nInjected: 1" :secret-access-key "s"}
+                       {:access-key-id "AKID/extra" :secret-access-key "s"}
+                       {:access-key-id "AKID space" :secret-access-key "s"}
+                       {:access-key-id "AKID,comma" :secret-access-key "s"}
+                       {:access-key-id "AKID" :secret-access-key "sec\nret"}
+                       {:access-key-id "AKID" :secret-access-key "s" :session-token "tok\r\nx:1"}]]
+      (is (thrown? clojure.lang.ExceptionInfo
+            (sigv4/sign {:method "POST" :path "/" :headers {"host" "h"} :body ""}
+                        {:credentials bad-creds :region "us-east-1" :service "dynamodb" :instant instant}))
+          (pr-str bad-creds)))
+    (is (thrown? clojure.lang.ExceptionInfo
+          (sigv4/sign {:method "POST" :path "/" :headers {"host" "h" "x-custom" "a\r\nb: c"} :body ""}
+                      {:credentials example-creds :region "us-east-1" :service "dynamodb" :instant instant})))
+    (is (thrown? clojure.lang.ExceptionInfo
+          (sigv4/sign {:method "POST" :path "/" :headers {"host" "h"} :body ""}
+                      {:credentials example-creds :region "us-east-1/evil" :service "dynamodb" :instant instant})))))

@@ -91,8 +91,9 @@
 
 (defn- projected
   [request]
-  (let [names (get request "ExpressionAttributeNames")]
-    (set (map #(get names %) (str/split (get request "ProjectionExpression") #", ")))))
+  (when-let [pe (get request "ProjectionExpression")]
+    (let [names (get request "ExpressionAttributeNames")]
+      (set (map #(get names %) (str/split pe #", "))))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -202,37 +203,40 @@
   (let [endpoint (or (System/getenv "DYNAMODB_ENDPOINT")
                      (throw (ex-info "DYNAMODB_ENDPOINT is required for e2e" {})))
         t0 (System/nanoTime)
-        c (client/make-client {:endpoint endpoint :timeout-ms 15000})
-        _ (seed! c)
-        seed-ms (elapsed-ms t0)
-        t1 (System/nanoTime)
-        compiled (compile-schema (grafir-ddb/adapter {:client c}))
-        handler (lambda/ring-lambda-handler {:schema compiled :timeout-ms 20000})
-        compile-ms (elapsed-ms t1)
-        t2 (System/nanoTime)
-        page1 (invoke handler {"sub" "u-1"} nil)
-        first-ms (elapsed-ms t2)
-        t3 (System/nanoTime)
-        cursor (get-in page1 ["data" "notesPage" "pageInfo" "endCursor"])
-        page2 (invoke handler {"sub" "u-1"} {"after" cursor})
-        second-ms (elapsed-ms t3)
-        anonymous (invoke handler nil nil)
-        notes (for [i [1 2 3]]
-                {"id" (str "000" i) "title" (str "Title " i) "body" (str "body " i)
-                 "tags" ["t" (str "n" i)] "secret" nil})]
-    (check! (nil? (get page1 "errors")) "no errors" page1)
-    (check! (= (vec notes) (get-in page1 ["data" "notes"])) "notes, JSON payload, and masking" page1)
-    (check! (= [{"node" {"id" "0001"}} {"node" {"id" "0002"}}] (get-in page1 ["data" "notesPage" "edges"]))
-            "first page" page1)
-    (check! (and (true? (get-in page1 ["data" "notesPage" "pageInfo" "hasNextPage"])) (string? cursor))
-            "first page has a cursor" page1)
-    (check! (= [{"node" {"id" "0003"}}] (get-in page2 ["data" "notesPage" "edges"])) "second page" page2)
-    (check! (false? (get-in page2 ["data" "notesPage" "pageInfo" "hasNextPage"])) "last page" page2)
-    (check! (= "UNAUTHENTICATED" (get-in anonymous ["errors" 0 "extensions" "code"]))
-            "no claims answers UNAUTHENTICATED" anonymous)
-    (println (json/write-str {"mode" "e2e" "response" page1} :escape-slash false))
-    (println (str "e2e: seed " seed-ms " ms, compile-schema " compile-ms " ms, first invocation "
-                  first-ms " ms, second invocation " second-ms " ms"))))
+        c (client/make-client {:endpoint endpoint :timeout-ms 15000})]
+    (try
+      (let [_ (seed! c)
+            seed-ms (elapsed-ms t0)
+            t1 (System/nanoTime)
+            compiled (compile-schema (grafir-ddb/adapter {:client c}))
+            handler (lambda/ring-lambda-handler {:schema compiled :timeout-ms 20000})
+            compile-ms (elapsed-ms t1)
+            t2 (System/nanoTime)
+            page1 (invoke handler {"sub" "u-1"} nil)
+            first-ms (elapsed-ms t2)
+            t3 (System/nanoTime)
+            cursor (get-in page1 ["data" "notesPage" "pageInfo" "endCursor"])
+            page2 (invoke handler {"sub" "u-1"} {"after" cursor})
+            second-ms (elapsed-ms t3)
+            anonymous (invoke handler nil nil)
+            notes (for [i [1 2 3]]
+                    {"id" (str "000" i) "title" (str "Title " i) "body" (str "body " i)
+                     "tags" ["t" (str "n" i)] "secret" nil})]
+        (check! (nil? (get page1 "errors")) "no errors" page1)
+        (check! (= (vec notes) (get-in page1 ["data" "notes"])) "notes, JSON payload, and masking" page1)
+        (check! (= [{"node" {"id" "0001"}} {"node" {"id" "0002"}}] (get-in page1 ["data" "notesPage" "edges"]))
+                "first page" page1)
+        (check! (and (true? (get-in page1 ["data" "notesPage" "pageInfo" "hasNextPage"])) (string? cursor))
+                "first page has a cursor" page1)
+        (check! (= [{"node" {"id" "0003"}}] (get-in page2 ["data" "notesPage" "edges"])) "second page" page2)
+        (check! (false? (get-in page2 ["data" "notesPage" "pageInfo" "hasNextPage"])) "last page" page2)
+        (check! (= "UNAUTHENTICATED" (get-in anonymous ["errors" 0 "extensions" "code"]))
+                "no claims answers UNAUTHENTICATED" anonymous)
+        (println (json/write-str {"mode" "e2e" "response" page1} :escape-slash false))
+        (println (str "e2e: seed " seed-ms " ms, compile-schema " compile-ms " ms, first invocation "
+                      first-ms " ms, second invocation " second-ms " ms")))
+      (finally
+        (client/close! c)))))
 
 
 (defn -main

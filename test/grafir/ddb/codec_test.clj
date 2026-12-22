@@ -2,6 +2,10 @@
   (:require
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [clojure.test.check.clojure-test :refer [defspec]]
+    [clojure.test.check.generators :as gen]
+    [clojure.test.check.properties :as prop]
+    [grafir.ddb.adapter :as ddb-adapter]
     [grafir.ddb.codec :as codec])
   (:import
     (java.nio.charset
@@ -127,3 +131,128 @@
                 :grafir/error :invalid-cursor
                 :extensions {:code "BAD_USER_INPUT"}}
                (ex-data e)))))))
+
+
+(deftest ddb-number-bounds-and-ratios
+  (testing "38-digit precision and -130..125 exponent boundaries"
+    (let [max-38 (apply str (repeat 38 "9"))
+          over-39 (apply str (repeat 39 "9"))]
+      (is (true? (codec/valid-ddb-number? max-38)))
+      (is (true? (codec/valid-ddb-number? (str "9." (apply str (repeat 37 "9")) "e125"))))
+      (is (true? (codec/valid-ddb-number? "1e-130")))
+      (is (false? (codec/valid-ddb-number? over-39)))
+      (is (false? (codec/valid-ddb-number? "1e126")))
+      (is (false? (codec/valid-ddb-number? "9e-131")))
+      (is (= (BigDecimal. ^String max-38) (codec/parse-number max-38)))
+      (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value (bigint (BigInteger. ^String over-39)))))
+      (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value (BigDecimal. ^String over-39))))
+      (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value 1.0e200)))
+      (is (thrown? clojure.lang.ExceptionInfo (codec/parse-number "1e126")))
+      (is (thrown? clojure.lang.ExceptionInfo (codec/parse-number "1e-131")))))
+  (testing "extreme exponents are rejected without scale expansion"
+    (is (false? (codec/valid-ddb-number? "1e999999999")))
+    (is (false? (codec/valid-ddb-number? "1e-999999999")))
+    (is (= 0 (codec/parse-number "0e-999999999")))
+    (is (= {"N" "0"} (codec/encode-value (BigDecimal. "0e-999999999"))))
+    (is (thrown? clojure.lang.ExceptionInfo (codec/parse-number "1e999999999")))
+    (is (thrown? clojure.lang.ExceptionInfo (codec/parse-number (str "1." (apply str (repeat 2000 "0")))))))
+  (testing "terminating Clojure Ratios encode cleanly while repeating Ratios fail"
+    (is (= {"N" "0.5"} (codec/encode-value (/ 1 2))))
+    (is (= {"N" "-0.375"} (codec/encode-value (/ -3 8))))
+    (is (= {"NS" ["0.125" "0.5"]} (codec/encode-value #{(/ 1 2) (/ 1 8)})))
+    (is (thrown? clojure.lang.ExceptionInfo (codec/encode-value (/ 1 3))))))
+
+
+(deftest strict-attribute-value-and-key-canonicalization
+  (testing "canonical-key-value normalizes keyword tags, numbers, and Base64"
+    (is (= {"N" "10"} (codec/canonical-key-value {:N "10.00"})))
+    (is (= (codec/canonical-key-value {:N "10.0"})
+           (codec/canonical-key-value {"N" "1E+1"})))
+    (is (= (codec/canonical-key-value {:B "eA"})
+           (codec/canonical-key-value {"B" "eA=="})))
+    (is (= {"S" "abc"} (codec/canonical-key-value {:S "abc"})))
+    (is (thrown? clojure.lang.ExceptionInfo (codec/canonical-key-value {:N "bad"})))
+    (is (thrown? clojure.lang.ExceptionInfo (codec/canonical-key-value {:B "%%%"}))))
+  (testing "decode-value enforces payload types for every AttributeValue tag"
+    (doseq [bad [{"S" 123}
+                 {"N" 123}
+                 {"N" "1e999999999"}
+                 {"BOOL" "false"}
+                 {"NULL" false}
+                 {"NULL" 1}
+                 {"B" "%%%not-base64%%%"}
+                 {"B" 123}
+                 {"BS" ["%%%not-base64%%%"]}
+                 {"SS" [123]}
+                 {"NS" [123]}
+                 {"NS" ["bad"]}
+                 {"L" "not-a-list"}
+                 {"M" ["not-a-map"]}
+                 {:foo/S "namespaced-tag"}]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Malformed DynamoDB AttributeValue"
+            (codec/decode-value bad))
+          (pr-str bad)))))
+
+
+(deftest non-canonical-cursors-are-rejected
+  (let [raw-b64 (fn [^String s]
+                  (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
+                                   (.getBytes s StandardCharsets/UTF_8)))
+        padded (.encodeToString (Base64/getUrlEncoder)
+                                (.getBytes "{\"pk\":{\"S\":\"a\"}}" StandardCharsets/UTF_8))]
+    (doseq [bad [padded
+                 (raw-b64 "{\"pk\":{\"S\":\"a\"}} ")
+                 (raw-b64 "{\"pk\":{\"S\":\"a\"}}trailing")
+                 (raw-b64 "{ \"pk\" : { \"S\" : \"a\" } }")
+                 (raw-b64 "{\"sk\":{\"S\":\"2\"},\"pk\":{\"S\":\"1\"}}")
+                 (raw-b64 "{\"pk\":{\"S\":\"a\"},\"pk\":{\"S\":\"b\"}}")]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid pagination cursor"
+            (codec/decode-cursor bad))
+          bad))))
+
+
+(def ^:private gen-cursor-av
+  (gen/one-of [(gen/fmap (fn [s] {"S" s}) (gen/not-empty gen/string-alphanumeric))
+               (gen/fmap (fn [n] {"N" (str n)}) gen/small-integer)
+               (gen/fmap (fn [bs] {"B" (.encodeToString (Base64/getEncoder) (byte-array bs))})
+                         (gen/not-empty (gen/vector (gen/choose 0 127) 1 16)))]))
+
+
+(def ^:private gen-cursor-map
+  (gen/fmap #(into (sorted-map) %)
+            (gen/not-empty (gen/map (gen/elements ["pk" "sk" "gsi1pk" "gsi1sk"]) gen-cursor-av {:max-elements 4}))))
+
+
+(defspec cursor-round-trip-is-canonical 150
+  (prop/for-all [k gen-cursor-map]
+                (let [encoded (codec/encode-cursor k)
+                      decoded (codec/decode-cursor encoded)]
+                  (and (= k decoded)
+                       (= encoded (codec/encode-cursor decoded))))))
+
+
+(deftest adapter-read-field-and-callback-validation
+  (testing "numeric sets sort numerically while string sets sort lexicographically"
+    (is (= [2 9 10]
+           (ddb-adapter/read-field {:field-name :nums :field-def {:type [:list :Int]}}
+                                   {:nums #{10 2 9}})))
+    (is (= [1.0 2.5 10.0]
+           (ddb-adapter/read-field {:field-name :nums :field-def {:type [:list :Float]}}
+                                   {:nums #{10 2.5M 1}})))
+    (is (= ["2" "9" "10"]
+           (ddb-adapter/read-field {:field-name :nums :field-def {:type [:list :String]}}
+                                   {:nums #{10 2 9}})))
+    (is (= [1 2.5M 10]
+           (ddb-adapter/read-field {:field-name :nums :field-def {:type [:list :Decimal]}}
+                                   {:nums #{10 2.5M 1}})))
+    (is (= ["a" "b" "c"]
+           (ddb-adapter/read-field {:field-name :tags :field-def {:type [:list :String]}}
+                                   {:tags #{"c" "a" "b"}}))))
+  (testing "read-field resolves :ddb/attr aliases on raw maps"
+    (is (= "n-42"
+           (ddb-adapter/read-field {:field-name :id
+                                    :field-def {:type :ID :adapter-meta {:ddb/attr "note_id"}}}
+                                   {"note_id" "n-42"}))))
+  (testing "make-adapter validates callback options eagerly"
+    (is (thrown? clojure.lang.ExceptionInfo (ddb-adapter/make-adapter {:on-request "not-a-fn"})))
+    (is (thrown? clojure.lang.ExceptionInfo (ddb-adapter/make-adapter {:on-consumed-capacity 123})))))

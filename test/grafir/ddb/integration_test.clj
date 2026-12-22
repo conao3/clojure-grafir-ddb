@@ -76,7 +76,16 @@
      "GlobalSecondaryIndexes" [{"IndexName" "gsi1"
                                 "KeySchema" [{"AttributeName" "gsi1pk" "KeyType" "HASH"}
                                              {"AttributeName" "gsi1sk" "KeyType" "RANGE"}]
-                                "Projection" {"ProjectionType" "ALL"}}]}))
+                                "Projection" {"ProjectionType" "ALL"}}]})
+  (try (client/delete-table (ddb) {"TableName" fx/num-table}) (catch Exception _ nil))
+  (client/create-table
+    (ddb)
+    {"TableName" fx/num-table
+     "BillingMode" "PAY_PER_REQUEST"
+     "AttributeDefinitions" [{"AttributeName" "pk_num" "AttributeType" "N"}
+                             {"AttributeName" "sk_num" "AttributeType" "N"}]
+     "KeySchema" [{"AttributeName" "pk_num" "KeyType" "HASH"}
+                  {"AttributeName" "sk_num" "KeyType" "RANGE"}]}))
 
 
 (defn- seed!
@@ -90,7 +99,26 @@
   (doseq [[n c] [["0000" "C#1"] ["0000" "C#2"] ["0000" "C#3"] ["0001" "C#1"] ["9000" "C#1"]]]
     (put! {:pk (str "NOTE#" n) :sk c :comment_id (str n "-" c) :body (str "comment " n " " c)}))
   (put! {:pk "ACCOUNT#acc-1" :sk "META" :account_id "acc-1" :status "active"
-         :data (json/write-str {:displayName "Acme" :plan "pro" :seats 5 :status "spoofed"})}))
+         :data (json/write-str {:displayName "Acme" :plan "pro" :seats 5 :status "spoofed"})})
+  ;; 3-state filter operator matrix items under U#u-matrix
+  (put! {:pk "U#u-matrix" :sk "NOTE#0001" :note_id "m-absent" :title "Absent"})
+  (put! {:pk "U#u-matrix" :sk "NOTE#0002" :note_id "m-null" :title "Null" :tag nil})
+  (put! {:pk "U#u-matrix" :sk "NOTE#0003" :note_id "m-alpha" :title "Alpha" :tag "alpha"})
+  (put! {:pk "U#u-matrix" :sk "NOTE#0004" :note_id "m-beta" :title "Beta" :tag "beta"})
+  ;; Sparse filtered pagination items under U#u-sparse
+  (doseq [i (range 25)]
+    (put! (cond-> {:pk "U#u-sparse"
+                   :sk (str "NOTE#" (pad4 i))
+                   :note_id (pad4 i)
+                   :title (str "Sparse " i)}
+            (contains? #{14 23} i) (assoc :tag "rare"))))
+  ;; Numeric-key table items
+  (doseq [[shard-id label] [[100 "Shard A"] [200 "Shard B"]]]
+    (client/put-item (ddb) {"TableName" fx/num-table
+                            "Item" (codec/encode-item {:pk_num shard-id :sk_num 0 :label label})}))
+  (doseq [[seq-no shard-id v] [[1 100 "v1"] [2 200 "v2"] [3 100 "v3"]]]
+    (client/put-item (ddb) {"TableName" fx/num-table
+                            "Item" (codec/encode-item {:pk_num 7 :sk_num seq-no :shard_id shard-id :value v})})))
 
 
 (defn- with-table
@@ -103,7 +131,7 @@
     (swap! state assoc :compiled compiled)
     (create-table!)
     (seed!)
-    (try (f) (finally (reset! state nil)))))
+    (try (f) (finally (reset! state nil) (client/close! c)))))
 
 
 (use-fixtures :once with-table)
@@ -130,8 +158,9 @@
 
 (defn- projected
   [request]
-  (let [names (get request "ExpressionAttributeNames")]
-    (set (map #(get names %) (str/split (get request "ProjectionExpression") #", ")))))
+  (when-let [pe (get request "ProjectionExpression")]
+    (let [names (get request "ExpressionAttributeNames")]
+      (set (map #(get names %) (str/split pe #", "))))))
 
 
 (deftest ^:integration get-item-and-fail-closed
@@ -334,3 +363,77 @@
       (let [resp (handler (event nil (json/write-str {:query "{ me { id } }"})) nil)
             body (json/read-str (get resp "body"))]
         (is (= "UNAUTHENTICATED" (get-in body ["errors" 0 "extensions" "code"])))))))
+
+
+(deftest ^:integration numeric-keys-and-consistent-read
+  (testing "ConsistentRead GetItem"
+    (let [[res sent] (run "{ meConsistent { id name } }" member)]
+      (is (= {:data {:meConsistent {:id "u-1" :name "Alice"}}} res))
+      (is (true? (get (second (first sent)) "ConsistentRead")))))
+  (testing "numeric PK/SK GetItem, child BatchGetItem, and Connection cursor pagination"
+    (let [[res sent] (run "{ metric(tenant: 7, seq: \"2\") { seq value shard { label } } }" member)]
+      (is (= {:data {:metric {:seq 2 :value "v2" :shard {:label "Shard B"}}}} res))
+      (is (true? (get (second (first sent)) "ConsistentRead"))))
+    (let [q "query($after: String) { metricsPage(tenant: 7, first: 2, after: $after) {
+               edges { node { seq value shard { label } } }
+               pageInfo { hasNextPage endCursor } } }"
+          [p1 _] (run q member)
+          c1 (get-in p1 [:data :metricsPage :pageInfo :endCursor])
+          [p2 _] (run q member {:variables {:after c1}})]
+      (is (= [1 2] (mapv #(get-in % [:node :seq]) (get-in p1 [:data :metricsPage :edges]))))
+      (is (= ["Shard A" "Shard B"] (mapv #(get-in % [:node :shard :label]) (get-in p1 [:data :metricsPage :edges]))))
+      (is (true? (get-in p1 [:data :metricsPage :pageInfo :hasNextPage])))
+      (is (= [3] (mapv #(get-in % [:node :seq]) (get-in p2 [:data :metricsPage :edges]))))
+      (is (false? (get-in p2 [:data :metricsPage :pageInfo :hasNextPage]))))
+    (let [[bad sent] (run "{ metric(tenant: 7, seq: \"not-a-number\") { seq } }" member)]
+      (is (= "BAD_USER_INPUT" (get-in bad [:errors 0 :extensions :code])))
+      (is (empty? sent)))))
+
+
+(deftest ^:integration filter-operators-three-state-matrix
+  (let [ctx {:sub "u-matrix" :roles #{:member}}
+        ids-for (fn [filter-map]
+                  (let [[res _] (run "query($f: NoteFilter) { notes(filter: $f) { id } }"
+                                     ctx {:variables {:f filter-map}})]
+                    (is (nil? (:errors res)))
+                    (mapv :id (get-in res [:data :notes]))))]
+    (is (= ["m-absent" "m-null"] (ids-for {:tag {:isNull true}})))
+    (is (= ["m-alpha" "m-beta"] (ids-for {:tag {:isNull false}})))
+    (is (= ["m-null" "m-alpha" "m-beta"] (ids-for {:tag {:exists true}})))
+    (is (= ["m-absent"] (ids-for {:tag {:exists false}})))
+    (is (= ["m-absent" "m-null" "m-beta"] (ids-for {:tag {:ne "alpha"}})))))
+
+
+(deftest ^:integration max-pages-gap-resumes-from-end-cursor
+  (let [ctx {:sub "u-sparse" :roles #{:member}}
+        q "query($after: String) { notesSparsePage(first: 2, tag: \"rare\", after: $after) {
+             edges { node { id } }
+             pageInfo { hasNextPage startCursor endCursor } } }"
+        pages (loop [after nil
+                     acc []]
+                (let [[res sent] (run q ctx {:variables {:after after}})
+                      conn (get-in res [:data :notesSparsePage])
+                      acc (conj acc {:ids (mapv #(get-in % [:node :id]) (:edges conn))
+                                     :page-info (:pageInfo conn)
+                                     :queries (count sent)
+                                     :errors (:errors res)})]
+                  (if (and (get-in conn [:pageInfo :hasNextPage]) (< (count acc) 20))
+                    (recur (get-in conn [:pageInfo :endCursor]) acc)
+                    acc)))]
+    (is (every? nil? (map :errors pages)))
+    (is (every? #(<= 1 % 2) (map :queries pages)))
+    (testing "the first request exhausts max-pages with zero matches, nil startCursor, and a resumable endCursor"
+      (is (= [] (:ids (first pages))))
+      (is (true? (get-in (first pages) [:page-info :hasNextPage])))
+      (is (nil? (get-in (first pages) [:page-info :startCursor])))
+      (is (string? (get-in (first pages) [:page-info :endCursor]))))
+    (is (= ["0014" "0023"] (vec (mapcat :ids pages))))
+    (is (false? (get-in (peek pages) [:page-info :hasNextPage])))))
+
+
+(deftest ^:integration non-connection-filtered-list-truncates-at-page-budget
+  (testing "a non-connection :many query stops at its Limit/max-pages budget without refilling beyond it"
+    (let [[res sent] (run "{ orgNotes(orgId: \"shared\", limit: 2) { id } }" member)]
+      (is (nil? (:errors res)))
+      (is (<= (count (get-in res [:data :orgNotes])) 2))
+      (is (<= (count sent) 5)))))

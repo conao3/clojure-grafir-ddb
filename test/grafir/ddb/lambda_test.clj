@@ -12,7 +12,8 @@
       HttpHandler
       HttpServer)
     (java.io
-      IOException)
+      IOException
+      StringWriter)
     (java.net
       InetSocketAddress)
     (java.net.http
@@ -368,3 +369,159 @@
         (is (= 1 (count @(:served rt))))
         (finally
           (peer/stop rt))))))
+
+
+(deftest malformed-base64-and-header-cookie-edge-cases
+  (let [h (handler)]
+    (testing "malformed Base64 body returns HTTP 400 BAD_REQUEST on both v2 and v1"
+      (let [bad-v2 (assoc (v2-event {:claims {"sub" "u-1"}})
+                          "isBase64Encoded" true
+                          "body" "%%%not-base64%%%")
+            bad-v1 (assoc (v1-event {:claims {"sub" "u-1"}})
+                          "isBase64Encoded" true
+                          "body" "%%%not-base64%%%")
+            r2 (h bad-v2)
+            r1 (h bad-v1)]
+        (is (= 400 (get r2 "statusCode")))
+        (is (= "BAD_REQUEST" (get-in (body-json r2) ["errors" 0 "extensions" "code"])))
+        (is (= 400 (get r1 "statusCode")))
+        (is (= "BAD_REQUEST" (get-in (body-json r1) ["errors" 0 "extensions" "code"]))))))
+  (testing "apigw-v2->ring merges existing cookie header with cookies array"
+    (let [req (lambda/apigw-v2->ring {"version" "2.0"
+                                      "rawPath" "/graphql"
+                                      "headers" {"Cookie" "c0=0"}
+                                      "cookies" ["c1=1" "c2=2"]})]
+      (is (= "c0=0; c1=1; c2=2" (get-in req [:headers "cookie"])))))
+  (testing "apigw-v1->ring falls back when multiValue maps are empty and joins Cookie with semicolons"
+    (let [req-empty (lambda/apigw-v1->ring {"httpMethod" "GET"
+                                            "path" "/graphql"
+                                            "headers" {"Accept" "application/json"}
+                                            "multiValueHeaders" {}
+                                            "queryStringParameters" {"query" "{ whoami }"}
+                                            "multiValueQueryStringParameters" {}})
+          req-cookie (lambda/apigw-v1->ring {"httpMethod" "POST"
+                                             "path" "/graphql"
+                                             "multiValueHeaders" {"Cookie" ["a=1" "b=2"]
+                                                                  "X-Multi" ["x" "y"]}})]
+      (is (= "application/json" (get-in req-empty [:headers "accept"])))
+      (is (= "query=%7B+whoami+%7D" (:query-string req-empty)))
+      (is (= "a=1; b=2" (get-in req-cookie [:headers "cookie"])))
+      (is (= "x,y" (get-in req-cookie [:headers "x-multi"])))))
+  (testing "ring->apigw-v1 keeps multi-value Set-Cookie out of single-value headers and joins vector bodies"
+    (let [c1 "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+          c2 "b=2; Path=/"
+          resp (lambda/ring->apigw-v1 {:status 200
+                                       :headers {"Content-Type" "application/json"
+                                                 "Set-Cookie" [c1 c2]}
+                                       :body ["hello" " " "world"]})]
+      (is (= "hello world" (get resp "body")))
+      (is (= {"content-type" "application/json"} (get resp "headers")))
+      (is (= {"content-type" ["application/json"]
+              "set-cookie" [c1 c2]}
+             (get resp "multiValueHeaders"))))))
+
+
+(deftest timeout-ms-fn-composes-with-lambda-deadline
+  (testing "a large :timeout-ms-fn cannot bypass Lambda-Runtime-Deadline-Ms"
+    (let [h (handler {:deadline-margin-ms 0
+                      :timeout-ms-fn (constantly 100000)})
+          resp (h (v2-event {:body (gql "{ slow }") :claims {"sub" "u-1"}})
+                  {:deadline-ms (+ (System/currentTimeMillis) 50)})]
+      (is (= "TIMEOUT" (get-in (body-json resp) ["errors" 0 "extensions" "code"])))))
+  (testing "a tighter :timeout-ms-fn still caps a generous Lambda deadline"
+    (let [h (handler {:deadline-margin-ms 0
+                      :timeout-ms-fn (constantly 40)})
+          resp (h (v2-event {:body (gql "{ slow }") :claims {"sub" "u-1"}})
+                  {:deadline-ms (+ (System/currentTimeMillis) 30000)})]
+      (is (= "TIMEOUT" (get-in (body-json resp) ["errors" 0 "extensions" "code"]))))))
+
+
+(deftest runtime-loop-validation-logging-fatal-and-interrupt
+  (testing "missing :handler and :init fails immediately without network calls"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a callable :handler or :init"
+          (lambda/run-runtime-loop! {:runtime-api "127.0.0.1:9"}))))
+  (testing "blank request-id is rejected and malformed deadline falls back to nil"
+    (let [rt-bad (peer/start {:mode :close-after-response
+                              :respond (fn [_] [200 {"Lambda-Runtime-Aws-Request-Id" "   "} "{}"])})]
+      (try
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"empty or invalid request ID"
+              (lambda/run-runtime-loop! {:handler (fn [_ _] {})
+                                         :runtime-api (str "127.0.0.1:" (:port rt-bad))
+                                         :max-invocations 1})))
+        (finally
+          (peer/stop rt-bad))))
+    (let [seen-deadline (atom :unset)
+          rt-dl (peer/start {:mode :close-after-response
+                             :respond (fn [{:keys [method]}]
+                                        (if (= "GET" method)
+                                          [200 {"Lambda-Runtime-Aws-Request-Id" "req-dl"
+                                                "Lambda-Runtime-Deadline-Ms" "not-a-long"}
+                                           "{}"]
+                                          [202 {} ""]))})]
+      (try
+        (is (= 1 (lambda/run-runtime-loop! {:handler (fn [_ ctx]
+                                                       (reset! seen-deadline (:deadline-ms ctx))
+                                                       {"ok" true})
+                                            :runtime-api (str "127.0.0.1:" (:port rt-dl))
+                                            :max-invocations 1})))
+        (is (nil? @seen-deadline))
+        (finally
+          (peer/stop rt-dl)))))
+  (testing "handler errors and non-2xx Runtime API POSTs are logged to stderr"
+    (let [rt (peer/start {:mode :close-after-response
+                          :respond (fn [{:keys [method path]}]
+                                     (cond
+                                       (= "GET" method)
+                                       [200 {"Lambda-Runtime-Aws-Request-Id" "req-log"} "{\"fail\":true}"]
+                                       (str/ends-with? path "/error")
+                                       [413 {} ""]
+                                       :else [202 {} ""]))})
+          err-out (StringWriter.)]
+      (try
+        (binding [*err* err-out]
+          (is (= 1 (lambda/run-runtime-loop! {:handler (fn [_ _] (throw (ex-info "boom-log" {})))
+                                              :runtime-api (str "127.0.0.1:" (:port rt))
+                                              :max-invocations 1}))))
+        (let [logged (str err-out)]
+          (is (str/includes? logged "req-log"))
+          (is (str/includes? logged "boom-log"))
+          (is (str/includes? logged "HTTP 413")))
+        (finally
+          (peer/stop rt)))))
+  (testing "OutOfMemoryError is reported once and rethrown without polling the next invocation"
+    (let [{:keys [^HttpServer server api posts]}
+          (runtime-server [["req-oom-1" {"n" 1}] ["req-oom-2" {"n" 2}]])
+          seen (atom [])
+          err-out (StringWriter.)]
+      (try
+        (binding [*err* err-out]
+          (is (thrown? OutOfMemoryError
+                (lambda/run-runtime-loop! {:handler (fn [ev _]
+                                                      (swap! seen conj (get ev "n"))
+                                                      (throw (OutOfMemoryError. "simulated oom")))
+                                           :runtime-api api
+                                           :max-invocations 2}))))
+        (is (= [1] @seen))
+        (is (= ["/2018-06-01/runtime/invocation/req-oom-1/error"] (mapv :path @posts)))
+        (finally
+          (.stop server 0)))))
+  (testing "InterruptedException restores the thread interrupt flag and stops the loop"
+    (let [{:keys [^HttpServer server api]}
+          (runtime-server [["req-int-1" {"n" 1}] ["req-int-2" {"n" 2}]])
+          interrupted-after (atom false)
+          handled (atom nil)
+          worker (Thread.
+                   (fn []
+                     (reset! handled
+                             (lambda/run-runtime-loop!
+                               {:handler (fn [_ _] (throw (InterruptedException. "stop")))
+                                :runtime-api api
+                                :max-invocations 2}))
+                     (reset! interrupted-after (.isInterrupted (Thread/currentThread)))))]
+      (try
+        (.start worker)
+        (.join worker 5000)
+        (is (= 0 @handled))
+        (is (true? @interrupted-after))
+        (finally
+          (.stop server 0))))))

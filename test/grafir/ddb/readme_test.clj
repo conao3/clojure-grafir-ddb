@@ -1,6 +1,7 @@
 (ns grafir.ddb.readme-test
   "The README Quick Example, verbatim."
   (:require
+    [clojure.edn :as edn]
     [clojure.test :refer [deftest is]]
     [grafir.core :as grafir]
     [grafir.ddb.core :as grafir-ddb]))
@@ -51,3 +52,17 @@
                  first)]
     (is (= :ddb/empty (:step/kind step)))
     (is (not (contains? step :ddb/request)))))
+
+
+(deftest readme-dependency-versions-match-deps-edn
+  (let [deps-edn (edn/read-string (slurp "deps.edn"))
+        readme (slurp "README.md")
+        expected-grafir (get-in deps-edn [:deps 'io.github.conao3/grafir :mvn/version])
+        expected-self (get-in deps-edn [:aliases :build :build/project :version])
+        expected-clj (get-in deps-edn [:deps 'org.clojure/clojure :mvn/version])]
+    (is (= expected-grafir
+           (second (re-find #"io\.github\.conao3/grafir\s+\{:mvn/version\s+\"([0-9.]+)\"\}" readme))))
+    (is (= expected-self
+           (second (re-find #"io\.github\.conao3/grafir-ddb\s+\{:mvn/version\s+\"([0-9.]+)\"\}" readme))))
+    (is (= expected-clj
+           (second (re-find #"Clojure-([0-9.]+)-" readme))))))
