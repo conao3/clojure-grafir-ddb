@@ -17,7 +17,7 @@ Regardless of how the implementation evolves, preserve these four invariants.
 ### No Unintended Scans and Fail-Closed Key Binding
 
 - Every DynamoDB read operation resolves to an explicit `GetItem`, `Query`, or `BatchGetItem` with a bound partition key; `Scan` is rejected at compile time and plan time.
-- Any partition key or sort key template referencing a missing (`nil`) `:ctx/*` or `:arg/*` operand fails closed before network I/O rather than emitting a partial prefix such as `"U#"`.
+- Any partition key or sort key template referencing a missing (`nil` or blank) `:ctx/*` or `:arg/*` operand fails closed before network I/O rather than emitting a partial prefix such as `"U#"`.
 - Unmapped GraphQL arguments on DynamoDB-backed fields are rejected at schema compile time.
 
 ### Minimal Projections and Mask Non-Interference

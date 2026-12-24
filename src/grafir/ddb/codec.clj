@@ -23,10 +23,16 @@
       ByteBuffer)
     (java.nio.charset
       StandardCharsets)
+    (java.security
+      MessageDigest)
     (java.util
       Base64
       Base64$Decoder
-      Base64$Encoder)))
+      Base64$Encoder)
+    (javax.crypto
+      Mac)
+    (javax.crypto.spec
+      SecretKeySpec)))
 
 
 (set! *warn-on-reflection* true)
@@ -418,12 +424,62 @@
            x)}))
 
 
+(def ^:private min-cursor-key-bytes 32)
+
+
+(defn cursor-key-bytes
+  "The HMAC key bytes of a `:cursor-key` (a string, read as UTF-8, or a byte
+  array) of at least 32 bytes. The error never carries the key."
+  ^bytes [cursor-key]
+  (let [bs (cond
+             (string? cursor-key) (.getBytes ^String cursor-key StandardCharsets/UTF_8)
+             (bytes? cursor-key) cursor-key
+             :else nil)]
+    (when (or (nil? bs) (< (alength ^bytes bs) (long min-cursor-key-bytes)))
+      (throw (ex-info (str ":cursor-key must be a string or byte array of at least " min-cursor-key-bytes " bytes")
+                      {:grafir/error :invalid-cursor-key})))
+    bs))
+
+
+(defn- cursor-mac
+  "The URL-safe Base64 HMAC-SHA256 of an encoded cursor payload."
+  ^String [cursor-key ^String payload]
+  (let [mac (Mac/getInstance "HmacSHA256")]
+    (.init mac (SecretKeySpec. (cursor-key-bytes cursor-key) "HmacSHA256"))
+    (.encodeToString url-encoder
+                     (.doFinal mac (.getBytes (str "grafir-ddb-cursor:" payload) StandardCharsets/UTF_8)))))
+
+
+(defn- cursor-payload
+  "The payload of `cursor`: the cursor itself without a key, or the part before
+  the last `.` once the signature after it verifies (in constant time)."
+  ^String [^String cursor cursor-key]
+  (if (nil? cursor-key)
+    cursor
+    (let [i (.lastIndexOf cursor ".")
+          _ (when (neg? i) (throw (invalid-cursor)))
+          payload (subs cursor 0 i)]
+      (when-not (MessageDigest/isEqual (.getBytes (cursor-mac cursor-key payload) StandardCharsets/UTF_8)
+                                       (.getBytes (subs cursor (inc i)) StandardCharsets/UTF_8))
+        (throw (invalid-cursor)))
+      payload)))
+
+
 (defn encode-cursor
   "Encode a DynamoDB key (`LastEvaluatedKey`, attribute name to
-  `AttributeValue`) as an opaque URL-safe Base64 cursor without padding."
-  ^String [key-map]
-  (let [canonical (into (sorted-map) (map (fn [[k v]] [(attr-name k) (canonical-av v)])) key-map)]
-    (.encodeToString url-encoder (.getBytes ^String (json/write-str canonical) StandardCharsets/UTF_8))))
+  `AttributeValue`) as an opaque URL-safe Base64 cursor without padding.
+
+  With `{:cursor-key k}` the cursor is `<payload>.<signature>`, signed with
+  HMAC-SHA256 (deterministic, not encrypted)."
+  (^String [key-map]
+   (encode-cursor key-map nil))
+  (^String [key-map {:keys [cursor-key]}]
+   (let [canonical (into (sorted-map) (map (fn [[k v]] [(attr-name k) (canonical-av v)])) key-map)
+         payload (.encodeToString url-encoder
+                                  (.getBytes ^String (json/write-str canonical) StandardCharsets/UTF_8))]
+     (if (some? cursor-key)
+       (str payload "." (cursor-mac cursor-key payload))
+       payload))))
 
 
 (defn canonical-key-value
@@ -478,24 +534,29 @@
 (defn decode-cursor
   "Decode an opaque cursor back into a DynamoDB key map (attribute name string
   to `S`, `N`, or `B` `AttributeValue`). Enforces canonical cursor form and
-  throws a public `BAD_USER_INPUT` error for anything malformed."
-  [cursor]
-  (when-not (and (string? cursor)
-                 (not (str/blank? cursor))
-                 (<= (count cursor) (long max-cursor-length)))
-    (throw (invalid-cursor)))
-  (let [m (try
-            (->> (.decode (.newDecoder StandardCharsets/UTF_8)
-                          (ByteBuffer/wrap (.decode url-decoder ^String cursor)))
-                 str
-                 json/read-str)
-            (catch Exception _ (throw (invalid-cursor))))]
-    (when-not (and (map? m)
-                   (seq m)
-                   (<= (count m) 4)
-                   (every? (fn [[k v]] (and (string? k) (not (str/blank? k)) (key-av? v))) m))
-      (throw (invalid-cursor)))
-    (let [canonical (into (sorted-map) m)]
-      (when-not (= cursor (encode-cursor canonical))
-        (throw (invalid-cursor)))
-      canonical)))
+  throws a public `BAD_USER_INPUT` error for anything malformed. With
+  `{:cursor-key k}`, an unsigned cursor or one signed with another key is
+  malformed; without it, a signed cursor is."
+  ([cursor]
+   (decode-cursor cursor nil))
+  ([cursor {:keys [cursor-key]}]
+   (when-not (and (string? cursor)
+                  (not (str/blank? cursor))
+                  (<= (count cursor) (long max-cursor-length)))
+     (throw (invalid-cursor)))
+   (let [payload (cursor-payload cursor cursor-key)
+         m (try
+             (->> (.decode (.newDecoder StandardCharsets/UTF_8)
+                           (ByteBuffer/wrap (.decode url-decoder payload)))
+                  str
+                  json/read-str)
+             (catch Exception _ (throw (invalid-cursor))))]
+     (when-not (and (map? m)
+                    (seq m)
+                    (<= (count m) 4)
+                    (every? (fn [[k v]] (and (string? k) (not (str/blank? k)) (key-av? v))) m))
+       (throw (invalid-cursor)))
+     (let [canonical (into (sorted-map) m)]
+       (when-not (= payload (encode-cursor canonical))
+         (throw (invalid-cursor)))
+       canonical))))

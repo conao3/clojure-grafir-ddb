@@ -24,6 +24,7 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
       ];
 
@@ -39,7 +40,12 @@
         let
           jdk = pkgs.jdk25;
           clojure = pkgs.clojure.override { inherit jdk; };
-          leanfran = inputs.leanfran.packages.${system}.leanfran;
+          # leanfran and leankeel publish no aarch64-linux package, so that system
+          # runs, tests, and builds the library but does not regenerate or lint `lean/`.
+          leanTools = builtins.filter (p: p != null) [
+            (inputs.leanfran.packages.${system}.leanfran or null)
+            (inputs.leankeel.packages.${system}.default or null)
+          ];
           motoEnv = pkgs.python3.withPackages (ps: [
             ps.moto
             ps.flask
@@ -49,19 +55,28 @@
         in
         {
           devShells.default = pkgs.mkShell {
-            inputsFrom = [ config.treefmt.build.devShell ];
+            inputsFrom = [
+              config.treefmt.build.devShell
+              config.devShells.native
+            ];
             packages = [
-              jdk
-              clojure
               pkgs.clj-kondo
               pkgs.cljstyle
               pkgs.lean4
-              leanfran
-              inputs.leankeel.packages.${system}.default
+              pkgs.jq
+            ]
+            ++ leanTools;
+            GRAALVM_HOME = "${pkgs.graalvmPackages.graalvm-ce}";
+          };
+
+          # The tools of `make test-native` and `make test-ddb` only.
+          devShells.native = pkgs.mkShell {
+            packages = [
+              jdk
+              clojure
               motoEnv
               pkgs.graalvmPackages.graalvm-ce
               pkgs.gnumake
-              pkgs.jq
               pkgs.curl
             ];
             GRAALVM_HOME = "${pkgs.graalvmPackages.graalvm-ce}";

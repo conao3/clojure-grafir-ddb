@@ -3,8 +3,9 @@
 
 The safety decisions that every DynamoDB read plan goes through before any network I/O:
 
-- `evalTemplate` evaluates a key template fail-closed: a missing dynamic operand (`.dyn none`) or an
-  empty result rejects the template, so `pk = "U#<sub>"` never degrades into `"U#"`.
+- `evalTemplate` evaluates a key template fail-closed: a missing dynamic operand (absent, empty, or
+  whitespace only, as decided by `KeyPart.isMissing` and `isBlank`) or an empty result rejects the
+  template, so `pk = "U#<sub>"` never degrades into `"U#"`.
 - `validateAccess` decides whether an operation may run: `Scan` is always rejected, every operation
   needs a bound partition key, `GetItem` on a composite-key table needs a bound sort key, and
   `BatchGetItem` needs at least one key.
@@ -29,10 +30,23 @@ inductive KeyPart
   | dyn (val : Option String)
   deriving Repr, DecidableEq, Inhabited
 
-/-- Whether the part is a dynamic operand whose value is missing. -/
+/-- Whether the code point is whitespace: the control characters U+0009 to U+000D and U+001C to
+U+001F, and the Unicode space, line, and paragraph separators other than the non-breaking spaces
+U+00A0, U+2007, and U+202F. -/
+def isBlankCode (n : Nat) : Bool :=
+  (9 ≤ n && n ≤ 13) || (28 ≤ n && n ≤ 32) || n == 0x1680 || (0x2000 ≤ n && n ≤ 0x2006) ||
+    (0x2008 ≤ n && n ≤ 0x200A) || n == 0x2028 || n == 0x2029 || n == 0x205F || n == 0x3000
+
+/-- Whether the string is empty or consists of whitespace only. -/
+def isBlank (s : String) : Bool :=
+  s.toList.all fun c => isBlankCode c.toNat
+
+/-- Whether the part is a dynamic operand whose value is missing: absent (`none`), empty, or
+whitespace only. -/
 def KeyPart.isMissing : KeyPart → Bool
+  | .lit _ => false
   | .dyn none => true
-  | _ => false
+  | .dyn (some s) => isBlank s
 
 /-- The text that the part contributes to the key. -/
 def KeyPart.text : KeyPart → String
@@ -53,15 +67,57 @@ def evalTemplate (parts : Array KeyPart) : Option String :=
     let s := joinParts parts
     if s = "" then none else some s
 
+/-- The whitespace code points, as explicit ranges. -/
+theorem isBlankCode_iff (n : Nat) :
+    isBlankCode n = true ↔
+      (9 ≤ n ∧ n ≤ 13) ∨ (28 ≤ n ∧ n ≤ 32) ∨ n = 0x1680 ∨ (0x2000 ≤ n ∧ n ≤ 0x2006) ∨
+        (0x2008 ≤ n ∧ n ≤ 0x200A) ∨ n = 0x2028 ∨ n = 0x2029 ∨ n = 0x205F ∨ n = 0x3000 := by
+  simp [isBlankCode, or_assoc]
+
+/-- Every boundary of the whitespace ranges, including the excluded non-breaking spaces. -/
+theorem isBlankCode_boundaries :
+    [8, 9, 13, 14, 27, 28, 32, 33, 0xA0, 0x167F, 0x1680, 0x1681, 0x1FFF, 0x2000, 0x2006, 0x2007,
+      0x2008, 0x200A, 0x200B, 0x2027, 0x2028, 0x2029, 0x202A, 0x202F, 0x205E, 0x205F, 0x2060,
+      0x2FFF, 0x3000, 0x3001].map isBlankCode =
+    [false, true, true, false, false, true, true, false, false, false, true, false, false, true,
+      true, false, true, true, false, false, true, true, false, false, false, true, false, false,
+      true, false] := by
+  decide
+
+theorem isBlank_iff (s : String) :
+    isBlank s = true ↔ ∀ c ∈ s.toList, isBlankCode c.toNat = true := by
+  simp [isBlank]
+
+/-- The empty string is blank. -/
+theorem isBlank_empty : isBlank "" = true := by
+  decide
+
 theorem KeyPart.text_lit (s : String) : (KeyPart.lit s).text = s := rfl
 
 theorem KeyPart.text_dyn (v : Option String) : (KeyPart.dyn v).text = v.getD "" := by
   cases v <;> rfl
 
-theorem KeyPart.isMissing_iff (p : KeyPart) : p.isMissing = true ↔ p = .dyn none := by
+/-- The full specification of a missing part: a dynamic operand that is absent or blank. -/
+theorem KeyPart.isMissing_eq (p : KeyPart) :
+    p.isMissing = match p with
+      | .lit _ => false
+      | .dyn v => isBlank (v.getD "") := by
   cases p with
-  | lit s => simp [KeyPart.isMissing]
-  | dyn v => cases v <;> simp [KeyPart.isMissing]
+  | lit s => rfl
+  | dyn v =>
+    cases v with
+    | none => exact isBlank_empty.symm
+    | some s => rfl
+
+/-- A literal is never missing. -/
+theorem KeyPart.isMissing_lit (s : String) : (KeyPart.lit s).isMissing = false := rfl
+
+/-- An absent operand is missing. -/
+theorem KeyPart.isMissing_none : (KeyPart.dyn none).isMissing = true := rfl
+
+/-- A blank operand is missing. -/
+theorem KeyPart.isMissing_blank (s : String) (h : isBlank s = true) :
+    (KeyPart.dyn (some s)).isMissing = true := h
 
 theorem foldl_text (l : List KeyPart) (acc : String) :
     l.foldl (fun acc p => acc ++ p.text) acc = acc ++ String.join (l.map KeyPart.text) := by
@@ -75,17 +131,27 @@ theorem joinParts_eq (parts : Array KeyPart) :
   simp
 
 theorem any_isMissing_iff (parts : Array KeyPart) :
-    parts.any KeyPart.isMissing = true ↔ KeyPart.dyn none ∈ parts.toList := by
-  simp [KeyPart.isMissing_iff, Array.mem_iff_getElem]
+    parts.any KeyPart.isMissing = true ↔ ∃ p ∈ parts.toList, p.isMissing = true := by
+  rw [← Array.any_toList, List.any_eq_true]
 
-/-- The full specification: the key is the concatenation of the literals and the present operands,
-unless an operand is missing or the concatenation is empty. -/
+/-- Whether any part is missing, in terms of absent and blank operands. -/
+theorem any_isMissing_eq (parts : Array KeyPart) :
+    parts.any KeyPart.isMissing = parts.toList.any fun p => match p with
+      | .lit _ => false
+      | .dyn v => isBlank (v.getD "") := by
+  rw [← Array.any_toList]
+  congr 1
+  funext p
+  exact KeyPart.isMissing_eq p
+
+/-- The full specification: the key is the concatenation of the literals and the operands, unless
+an operand is missing or the concatenation is empty. -/
 theorem evalTemplate_spec (parts : Array KeyPart) :
     let joined := String.join (parts.toList.map fun p => match p with
       | .lit s => s
       | .dyn v => v.getD "")
     evalTemplate parts =
-      if (∀ p ∈ parts.toList, p ≠ .dyn none) ∧ joined ≠ "" then some joined else none := by
+      if (∀ p ∈ parts.toList, p.isMissing = false) ∧ joined ≠ "" then some joined else none := by
   intro joined
   have hj : joinParts parts = joined := by
     rw [joinParts_eq]
@@ -95,36 +161,46 @@ theorem evalTemplate_spec (parts : Array KeyPart) :
     cases p with
     | lit s => rfl
     | dyn v => exact KeyPart.text_dyn v
-  have hm : (∀ p ∈ parts.toList, p ≠ .dyn none) ↔ ¬ parts.any KeyPart.isMissing = true := by
+  have hm : (∀ p ∈ parts.toList, p.isMissing = false) ↔ ¬ parts.any KeyPart.isMissing = true := by
     rw [any_isMissing_iff]
     constructor
-    · intro h hm
-      exact h _ hm rfl
-    · intro h p hp heq
-      exact h (heq ▸ hp)
+    · intro h ⟨p, hp, hmiss⟩
+      rw [h p hp] at hmiss
+      exact Bool.false_ne_true hmiss
+    · intro h p hp
+      cases hmiss : p.isMissing with
+      | false => rfl
+      | true => exact absurd ⟨p, hp, hmiss⟩ h
   unfold evalTemplate
   dsimp only
   rw [hj]
   by_cases ha : parts.any KeyPart.isMissing = true
-  · have : ¬ (∀ p ∈ parts.toList, p ≠ .dyn none) := fun h => (hm.mp h) ha
+  · have : ¬ (∀ p ∈ parts.toList, p.isMissing = false) := fun h => (hm.mp h) ha
     rw [ite_eq_left ha, ite_eq_right (fun h => this h.1)]
-  · have : ∀ p ∈ parts.toList, p ≠ .dyn none := hm.mpr ha
+  · have : ∀ p ∈ parts.toList, p.isMissing = false := hm.mpr ha
     rw [ite_eq_right ha]
     by_cases he : joined = ""
     · rw [ite_eq_left he, ite_eq_right (fun h => h.2 he)]
     · rw [ite_eq_right he, ite_eq_left ⟨this, he⟩]
 
 /-- A template with a missing operand fails closed. -/
-theorem evalTemplate_none_of_missing (parts : Array KeyPart) (h : KeyPart.dyn none ∈ parts.toList) :
-    evalTemplate parts = none := by
+theorem evalTemplate_none_of_missing (parts : Array KeyPart) (p : KeyPart)
+    (h : p ∈ parts.toList) (hp : p.isMissing = true) : evalTemplate parts = none := by
   rw [evalTemplate_spec]
-  have : ¬ (∀ p ∈ parts.toList, p ≠ .dyn none) := fun hp => hp _ h rfl
+  have : ¬ (∀ q ∈ parts.toList, q.isMissing = false) := fun hq => by
+    rw [hq p h] at hp
+    exact Bool.false_ne_true hp
   exact ite_eq_right (fun hc => this hc.1)
 
-/-- A literal prefix followed by a missing operand never yields the bare prefix. -/
+/-- A literal prefix followed by an absent operand never yields the bare prefix. -/
 theorem evalTemplate_prefix_missing (pre : String) :
     evalTemplate #[.lit pre, .dyn none] = none :=
-  evalTemplate_none_of_missing _ (by simp)
+  evalTemplate_none_of_missing _ (.dyn none) (by simp) rfl
+
+/-- A literal prefix followed by a blank operand never yields the bare prefix. -/
+theorem evalTemplate_prefix_blank (pre s : String) (h : isBlank s = true) :
+    evalTemplate #[.lit pre, .dyn (some s)] = none :=
+  evalTemplate_none_of_missing _ (.dyn (some s)) (by simp) h
 
 /-- The empty template fails closed. -/
 theorem evalTemplate_empty : evalTemplate #[] = none := by
@@ -132,18 +208,18 @@ theorem evalTemplate_empty : evalTemplate #[] = none := by
 
 /-- An evaluated key is non-empty and comes from a template without missing operands. -/
 theorem evalTemplate_nonempty (parts : Array KeyPart) (s : String)
-    (h : evalTemplate parts = some s) : s ≠ "" ∧ KeyPart.dyn none ∉ parts.toList := by
+    (h : evalTemplate parts = some s) : s ≠ "" ∧ ∀ p ∈ parts.toList, p.isMissing = false := by
   rw [evalTemplate_spec] at h
   split at h
   · rename_i hc
     simp only [Option.some.injEq] at h
-    exact ⟨h ▸ hc.2, fun hm => hc.1 _ hm rfl⟩
+    exact ⟨h ▸ hc.2, hc.1⟩
   · simp at h
 
 /-- A template evaluates exactly when no operand is missing and the key is non-empty. -/
 theorem evalTemplate_all_present (parts : Array KeyPart) :
     (evalTemplate parts).isSome = true ↔
-      (∀ p ∈ parts.toList, p ≠ .dyn none) ∧
+      (∀ p ∈ parts.toList, p.isMissing = false) ∧
         String.join (parts.toList.map fun p => match p with
           | .lit s => s
           | .dyn v => v.getD "") ≠ "" := by

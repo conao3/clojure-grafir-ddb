@@ -15,6 +15,7 @@
     [clojure.data.json :as json]
     [clojure.string :as str]
     [grafir.core :as grafir]
+    [grafir.ddb.admin :as admin]
     [grafir.ddb.client :as client]
     [grafir.ddb.codec :as codec]
     [grafir.ddb.core :as grafir-ddb]
@@ -152,8 +153,8 @@
 
 (defn- seed!
   [c]
-  (try (client/delete-table c {"TableName" table}) (catch Exception _ nil))
-  (client/create-table
+  (try (admin/delete-table c {"TableName" table}) (catch Exception _ nil))
+  (admin/create-table
     c
     {"TableName" table
      "BillingMode" "PAY_PER_REQUEST"

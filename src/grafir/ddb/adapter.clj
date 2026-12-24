@@ -6,14 +6,20 @@
   Planning is delegated to `grafir.ddb.plan` (pure, zero I/O). Execution sends
   the planned requests through `grafir.ddb.client`, decodes items into rows
   keyed by both attribute and GraphQL field keywords, enforces residual
-  `:ddb/row-authz` predicates on every returned row, and shapes connections."
+  `:ddb/row-authz` predicates on every returned row, and shapes connections.
+  Child queries run on at most `:child-query-concurrency` virtual threads."
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
     [grafir.ddb.client :as client]
     [grafir.ddb.codec :as codec]
     [grafir.ddb.plan :as plan]
-    [grafir.schema.core :as schema]))
+    [grafir.schema.core :as schema])
+  (:import
+    (java.util.concurrent.atomic
+      AtomicBoolean
+      AtomicInteger
+      AtomicReference)))
 
 
 (set! *warn-on-reflection* true)
@@ -98,30 +104,28 @@
 
 
 (defn- run-query
-  "Read `Query` pages until `want` items are collected, the partition ends, or
-  the page budget is spent. Returns `{:items :full? :resume-key}`, where
-  `:resume-key` is the `LastEvaluatedKey` to continue from when the budget ran
-  out before `want` items were found."
-  [exec-ctx opts c request want max-pages deadline]
-  (let [filtered? (contains? request "FilterExpression")
-        req-limit (long (or (get request "Limit") want))
-        unfiltered-cap (max (long max-pages)
-                            (+ 2 (long (Math/ceil (/ (double want)
-                                                     (double (max 1 req-limit)))))))
-        page-cap (long (if filtered? max-pages unfiltered-cap))]
+  "Read `Query` pages until `want` rows are collected, the partition ends, or
+  the page cap (`plan/page-cap`) is spent. `accept` maps a raw item to a row,
+  or to nil to skip it, so items rejected by residual row authorization are
+  made up for from later items and pages within the same cap. Returns
+  `{:rows :full? :resume-key}`, where `:resume-key` is the `LastEvaluatedKey`
+  to continue from when the cap was reached before `want` rows were found."
+  [exec-ctx opts c request want max-pages deadline accept]
+  (let [want (long want)
+        cap (plan/page-cap request want (long max-pages))]
     (loop [page 0
-           items []
+           rows []
            start-key (get request "ExclusiveStartKey")]
       (let [req (cond-> (dissoc request "ExclusiveStartKey")
                   start-key (assoc "ExclusiveStartKey" start-key))
             resp (call! exec-ctx opts c "Query" req deadline)
-            items (into items (get resp "Items"))
+            rows (into rows (comp (keep accept) (take (- want (count rows)))) (get resp "Items"))
             lek (not-empty (get resp "LastEvaluatedKey"))]
         (cond
-          (>= (count items) (long want)) {:items (subvec items 0 want) :full? true}
-          (nil? lek) {:items items :full? false}
-          (< (inc page) page-cap) (recur (inc page) items lek)
-          :else {:items items :full? false :resume-key lek})))))
+          (>= (count rows) want) {:rows rows :full? true}
+          (nil? lek) {:rows rows :full? false}
+          (< (inc page) cap) (recur (inc page) rows lek)
+          :else {:rows rows :full? false :resume-key lek})))))
 
 
 (defn- empty-value
@@ -137,42 +141,43 @@
 
 
 (defn- cursor-of
-  [step raw]
-  (codec/encode-cursor (select-keys raw (get-in step [:ddb/decode :cursor-attrs]))))
+  [opts step raw]
+  (codec/encode-cursor (select-keys raw (get-in step [:ddb/decode :cursor-attrs]))
+                       (select-keys opts [:cursor-key])))
+
+
+(defn- execute-connection
+  "One connection page. Rows rejected by residual authorization are dropped
+  from `edges` but still advance the cursor, so a page may hold fewer edges."
+  [exec-ctx opts c step request deadline]
+  (let [limit (long (:ddb/limit step))
+        {:keys [rows full? resume-key]} (run-query exec-ctx opts c request (inc limit) (:ddb/max-pages step)
+                                                   deadline identity)
+        kept (if (> (count rows) limit) (subvec rows 0 limit) rows)
+        edges (into []
+                    (keep (fn [raw]
+                            (when-let [row (finish-row step exec-ctx raw)]
+                              {:node row :cursor (cursor-of opts step raw)})))
+                    kept)]
+    {:edges edges
+     :pageInfo {:hasNextPage (or full? (some? resume-key))
+                :hasPreviousPage (boolean (get-in step [:ddb/connection :has-previous?]))
+                :startCursor (:cursor (first edges))
+                :endCursor (cond
+                             resume-key (codec/encode-cursor resume-key (select-keys opts [:cursor-key]))
+                             (seq kept) (cursor-of opts step (peek kept))
+                             :else nil)}}))
 
 
 (defn- execute-query
   [exec-ctx opts c step request deadline]
-  (let [limit (long (:ddb/limit step))
-        connection? (:ddb/connection? step)
-        want (if connection? (inc limit) limit)
-        {:keys [items full? resume-key]} (run-query exec-ctx opts c request want
-                                                    (or (:ddb/max-pages step) plan/default-max-pages)
-                                                    deadline)
-        kept (if (> (count items) limit) (subvec items 0 limit) items)
-        ctx exec-ctx]
-    (cond
-      connection?
-      (let [edges (into []
-                        (keep (fn [raw]
-                                (when-let [row (finish-row step ctx raw)]
-                                  {:node row :cursor (cursor-of step raw)})))
-                        kept)
-            end-cursor (cond
-                         resume-key (codec/encode-cursor resume-key)
-                         (seq kept) (cursor-of step (peek kept))
-                         :else nil)]
-        {:edges edges
-         :pageInfo {:hasNextPage (or (and full? (> want limit)) (some? resume-key))
-                    :hasPreviousPage (boolean (get-in step [:ddb/connection :has-previous?]))
-                    :startCursor (:cursor (first edges))
-                    :endCursor end-cursor}})
-
-      (= :many (:ddb/cardinality step))
-      (into [] (keep #(finish-row step ctx %)) kept)
-
-      :else
-      (some #(finish-row step ctx %) kept))))
+  (if (:ddb/connection? step)
+    (execute-connection exec-ctx opts c step request deadline)
+    (let [{:keys [rows]} (run-query exec-ctx opts c request (:ddb/limit step) (:ddb/max-pages step)
+                                    deadline #(finish-row step exec-ctx %))]
+      (if (= :many (:ddb/cardinality step))
+        rows
+        (first rows)))))
 
 
 (defn- key-map
@@ -234,23 +239,91 @@
                   values))))
 
 
+(def default-child-query-concurrency
+  "Default bound on the parent keys queried at the same time by one step."
+  8)
+
+
+(defn- bounded-mapv
+  "`(mapv f xs)` on at most `concurrency` virtual threads with the caller's
+  dynamic bindings, in the order of `xs`. The first failure stops the
+  remaining work and is rethrown once every worker has ended; interrupting
+  the caller interrupts the workers."
+  [^long concurrency f xs]
+  (let [xs (vec xs)
+        n (count xs)
+        workers (min concurrency n)]
+    (if (<= workers 1)
+      (mapv f xs)
+      (let [results (object-array n)
+            next-index (AtomicInteger. 0)
+            failure (AtomicReference.)
+            interrupted (AtomicBoolean.)
+            work (bound-fn []
+                   (loop []
+                     (let [i (.getAndIncrement next-index)]
+                       (when (and (< i n) (nil? (.get failure)))
+                         (aset results i (f (nth xs i)))
+                         (recur)))))
+            threads (object-array workers)
+            interrupt-all! (fn []
+                             (doseq [^Thread t threads]
+                               (when t (.interrupt t))))
+            run (fn []
+                  (try
+                    (work)
+                    (catch Throwable t
+                      (when (.compareAndSet failure nil t)
+                        (interrupt-all!)))))]
+        (dotimes [i workers]
+          (aset threads i (.unstarted (Thread/ofVirtual) ^Runnable run)))
+        (doseq [^Thread t threads]
+          (.start t))
+        (doseq [^Thread t threads]
+          (loop []
+            (when-not (try
+                        (.join t)
+                        true
+                        (catch InterruptedException e
+                          (.set interrupted true)
+                          (.compareAndSet failure nil (client/ddb-error "Query" nil "Interrupted" (ex-message e) e))
+                          (interrupt-all!)
+                          false))
+              (recur))))
+        (when (.get interrupted)
+          (.interrupt (Thread/currentThread)))
+        (when-let [^Throwable t (.get failure)]
+          (throw t))
+        (vec results)))))
+
+
 (defn- execute-child-query
   [exec-ctx opts c step parent-rows deadline]
   (let [pk-field (:step/batch-parent-key step)
-        {:keys [pk-type pk sk-type sk]} (:ddb/key-template step)]
-    (into {}
-          (map (fn [v]
-                 (let [row {pk-field v}
-                       pk-s (plan/eval-bound pk row)
-                       sk-ss (mapv #(plan/eval-bound % row) sk)]
-                   [v (if (or (nil? pk-s) (some nil? sk-ss))
-                        (empty-value step)
-                        (let [av (fn [t s] (if (= :N t) {"N" s} {"S" s}))
-                              request (fill-key-placeholders (:ddb/request step)
-                                                             (av pk-type pk-s)
-                                                             (mapv #(av sk-type %) sk-ss))]
-                          (execute-query exec-ctx opts c step request deadline)))])))
-          (parent-values step parent-rows))))
+        {:keys [pk-type pk sk-type sk]} (:ddb/key-template step)
+        parents (vec (parent-values step parent-rows))
+        max-parents (long (:ddb/max-parents step))
+        _ (when (> (count parents) max-parents)
+            (throw (ex-info (str "Child query over " (count parents) " parent keys exceeds :ddb/max-parents "
+                                 max-parents)
+                            {:grafir/error :ddb-max-parents-exceeded
+                             :count (count parents)
+                             :ddb/max-parents max-parents})))
+        av (fn [t s] (if (= :N t) {"N" s} {"S" s}))
+        run-one (fn [v]
+                  (let [row {pk-field v}
+                        pk-s (plan/eval-bound pk row)
+                        sk-ss (mapv #(plan/eval-bound % row) sk)]
+                    (if (or (nil? pk-s) (some nil? sk-ss))
+                      (empty-value step)
+                      (let [request (fill-key-placeholders (:ddb/request step)
+                                                           (av pk-type pk-s)
+                                                           (mapv #(av sk-type %) sk-ss))]
+                        (execute-query exec-ctx opts c step request deadline)))))]
+    (zipmap parents
+            (bounded-mapv (long (or (:child-query-concurrency opts) default-child-query-concurrency))
+                          run-one
+                          parents))))
 
 
 (defn- empty-batch
@@ -385,6 +458,12 @@
   - `:on-consumed-capacity` optional `(fn [operation capacity-map] ...)` called
                    for each capacity map returned by DynamoDB (also settable
                    per request as `:ddb/on-consumed-capacity`)
+  - `:child-query-concurrency` the most parent keys of one child `Query` step
+                   read at the same time (default 8). Above 1, the callbacks
+                   above may be called from several threads at once
+  - `:cursor-key`  a string or byte array of at least 32 bytes. Connection
+                   cursors are then signed with HMAC-SHA256, and a cursor that
+                   is unsigned or altered is `BAD_USER_INPUT`
 
   The client can also be supplied per request as `:ddb/client` in Grafir's
   `:adapter-ctx`."
@@ -404,4 +483,11 @@
        (throw (ex-info ":on-consumed-capacity must be a function"
                        {:grafir/error :invalid-ddb-adapter-opts
                         :on-consumed-capacity (:on-consumed-capacity opts)})))
+     (when-let [n (:child-query-concurrency opts)]
+       (when-not (and (int? n) (pos? (long n)))
+         (throw (ex-info ":child-query-concurrency must be a positive integer"
+                         {:grafir/error :invalid-ddb-adapter-opts
+                          :child-query-concurrency n}))))
+     (when (some? (:cursor-key opts))
+       (codec/cursor-key-bytes (:cursor-key opts)))
      (->DdbAdapter opts (delay (client/make-client (:client-opts opts)))))))

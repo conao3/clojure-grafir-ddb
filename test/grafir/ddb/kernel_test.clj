@@ -1,6 +1,7 @@
 (ns grafir.ddb.kernel-test
   (:require
-    [clojure.test :refer [deftest is testing]]
+    [clojure.string :as str]
+    [clojure.test :as t]
     [clojure.test.check.clojure-test :refer [defspec]]
     [clojure.test.check.generators :as gen]
     [clojure.test.check.properties :as prop]
@@ -9,36 +10,54 @@
 
 ;; Key templates
 
-(deftest eval-template-test
-  (testing "literals and present operands concatenate in order"
-    (is (= "U#alice" (kernel/eval-template ["U#" {:value "alice"}])))
-    (is (= "T#t1#U#alice" (kernel/eval-template ["T#" {:value "t1"} "#U#" {:value "alice"}])))
-    (is (= "ITEM#42" (kernel/eval-template ["ITEM#" {:value 42}])))
-    (is (= "ITEM#a/b" (kernel/eval-template ["ITEM#" {:value :a/b}]))))
-  (testing "a missing operand fails closed instead of leaving the prefix"
-    (is (nil? (kernel/eval-template ["U#" {:value nil}])))
-    (is (nil? (kernel/eval-template [{:value nil} "#suffix"])))
-    (is (nil? (kernel/eval-template ["T#" {:value "t1"} "#U#" {:value nil}]))))
-  (testing "empty templates and empty keys fail closed"
-    (is (nil? (kernel/eval-template [])))
-    (is (nil? (kernel/eval-template [""])))
-    (is (nil? (kernel/eval-template ["" {:value ""}]))))
-  (testing "an empty operand is present, not missing"
-    (is (= "U#" (kernel/eval-template ["U#" {:value ""}]))))
-  (testing "malformed parts are rejected"
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/eval-template [:ctx/sub])))
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/eval-template [{:ref :ctx/sub}])))))
+(t/deftest eval-template-test
+  (t/testing "literals and present operands concatenate in order"
+    (t/is (= "U#alice" (kernel/eval-template ["U#" {:value "alice"}])))
+    (t/is (= "T#t1#U#alice" (kernel/eval-template ["T#" {:value "t1"} "#U#" {:value "alice"}])))
+    (t/is (= "ITEM#42" (kernel/eval-template ["ITEM#" {:value 42}])))
+    (t/is (= "ITEM#a/b" (kernel/eval-template ["ITEM#" {:value :a/b}]))))
+  (t/testing "a missing operand fails closed instead of leaving the prefix"
+    (t/is (nil? (kernel/eval-template ["U#" {:value nil}])))
+    (t/is (nil? (kernel/eval-template [{:value nil} "#suffix"])))
+    (t/is (nil? (kernel/eval-template ["T#" {:value "t1"} "#U#" {:value nil}]))))
+  (t/testing "empty templates and empty keys fail closed"
+    (t/is (nil? (kernel/eval-template [])))
+    (t/is (nil? (kernel/eval-template [""])))
+    (t/is (nil? (kernel/eval-template ["" {:value ""}]))))
+  (t/testing "an empty or whitespace-only operand is missing"
+    (doseq [blank ["" " " "\t\n" "\u000b" "\u001c" "\u1680" "\u2003" "\u2028" "\u205f" "\u3000" (keyword "")]]
+      (t/is (nil? (kernel/eval-template ["U#" {:value blank}])) (pr-str blank))))
+  (t/testing "surrounding whitespace is part of a present operand"
+    (t/is (= "U# a " (kernel/eval-template ["U#" {:value " a "}]))))
+  (t/testing "collections are rejected without echoing their content"
+    (doseq [v [[] ["a"] {} {:a "secret"} #{"a"} '() (map inc [1]) (java.util.ArrayList. ["a"]) (byte-array 2)]]
+      (let [e (try (kernel/eval-template ["U#" {:value v}]) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (t/is (= :invalid-ddb-key-operand (:grafir/error (ex-data e))) (pr-str v))
+        (t/is (not (re-find #"secret" (pr-str (ex-data e))))))))
+  (t/testing "malformed parts are rejected"
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/eval-template [:ctx/sub])))
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/eval-template [{:ref :ctx/sub}])))))
+
+
+(t/deftest operand-blankness-matches-the-jvm
+  (t/testing "every UTF-16 code unit outside the surrogates agrees with clojure.string/blank?"
+    (t/is (= []
+             (vec (for [i (concat (range 0 0xD800) (range 0xE000 0x10000))
+                        :let [s (str (char i))]
+                        :when (not= (str/blank? s) (kernel/operand-missing? s))]
+                    i))))))
 
 
 (def gen-key-part
   (gen/one-of [(gen/elements ["U#" "#" "ITEM#" ""])
                (gen/fmap (fn [v] {:value v})
-                         (gen/one-of [(gen/return nil) gen/string-alphanumeric]))]))
+                         (gen/one-of [(gen/elements [nil "" " " "\t"]) gen/string-alphanumeric]))]))
 
 
 (defn- model-eval-template
   [parts]
-  (when-not (some #(and (map? %) (nil? (:value %))) parts)
+  (when-not (some #(and (map? %) (str/blank? (:value %))) parts)
     (let [s (apply str (map #(if (map? %) (:value %) %) parts))]
       (when-not (= "" s) s))))
 
@@ -56,28 +75,28 @@
 
 ;; Access patterns
 
-(deftest validate-access-test
-  (testing "Scan is always rejected"
-    (is (= :reject-scan (kernel/validate-access {:op :scan :pk-bound? true :sk-bound? true :batch-size 5}))))
-  (testing "a partition key is always required"
+(t/deftest validate-access-test
+  (t/testing "Scan is always rejected"
+    (t/is (= :reject-scan (kernel/validate-access {:op :scan :pk-bound? true :sk-bound? true :batch-size 5}))))
+  (t/testing "a partition key is always required"
     (doseq [op [:get-item :query :batch-get]]
-      (is (= :reject-missing-pk (kernel/validate-access {:op op :sk-bound? true :batch-size 1})))))
-  (testing "GetItem on a composite-key table requires a sort key"
-    (is (= :reject-missing-sk (kernel/validate-access {:op :get-item :composite-key? true :pk-bound? true})))
-    (is (= :allow (kernel/validate-access {:op :get-item :composite-key? true :pk-bound? true :sk-bound? true})))
-    (is (= :allow (kernel/validate-access {:op :get-item :pk-bound? true}))))
-  (testing "Query needs only the partition key"
-    (is (= :allow (kernel/validate-access {:op :query :composite-key? true :pk-bound? true}))))
-  (testing "BatchGetItem needs at least one key"
-    (is (= :reject-empty-batch (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size 0})))
-    (is (= :reject-empty-batch (kernel/validate-access {:op :batch-get :pk-bound? true})))
-    (is (= :allow (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size 100}))))
-  (testing "allowed?"
-    (is (true? (kernel/allowed? {:op :query :pk-bound? true})))
-    (is (false? (kernel/allowed? {:op :scan :pk-bound? true}))))
-  (testing "malformed requests are rejected"
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/validate-access {:op :put-item :pk-bound? true})))
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size -1})))))
+      (t/is (= :reject-missing-pk (kernel/validate-access {:op op :sk-bound? true :batch-size 1})))))
+  (t/testing "GetItem on a composite-key table requires a sort key"
+    (t/is (= :reject-missing-sk (kernel/validate-access {:op :get-item :composite-key? true :pk-bound? true})))
+    (t/is (= :allow (kernel/validate-access {:op :get-item :composite-key? true :pk-bound? true :sk-bound? true})))
+    (t/is (= :allow (kernel/validate-access {:op :get-item :pk-bound? true}))))
+  (t/testing "Query needs only the partition key"
+    (t/is (= :allow (kernel/validate-access {:op :query :composite-key? true :pk-bound? true}))))
+  (t/testing "BatchGetItem needs at least one key"
+    (t/is (= :reject-empty-batch (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size 0})))
+    (t/is (= :reject-empty-batch (kernel/validate-access {:op :batch-get :pk-bound? true})))
+    (t/is (= :allow (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size 100}))))
+  (t/testing "allowed?"
+    (t/is (true? (kernel/allowed? {:op :query :pk-bound? true})))
+    (t/is (false? (kernel/allowed? {:op :scan :pk-bound? true}))))
+  (t/testing "malformed requests are rejected"
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/validate-access {:op :put-item :pk-bound? true})))
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/validate-access {:op :batch-get :pk-bound? true :batch-size -1})))))
 
 
 (defn- model-validate-access
@@ -105,28 +124,28 @@
 
 ;; Projections
 
-(deftest build-projection-test
-  (testing "keeps allowed and helper names in first-seen order without duplicates"
-    (is (= ["id" "name" "pk"]
-           (kernel/build-projection [{:name "id" :kind :allowed}
-                                     {:name "name"}
-                                     {:name "id" :kind :helper}
-                                     {:name "pk" :kind :helper}]))))
-  (testing "drops statically denied and empty names"
-    (is (= ["id"]
-           (kernel/build-projection [{:name "salary" :kind :static-deny}
-                                     {:name "" :kind :allowed}
-                                     {:name "id" :kind :allowed}]))))
-  (testing "a name allowed by another entry is still projected"
-    (is (= ["email"]
-           (kernel/build-projection [{:name "email" :kind :static-deny}
-                                     {:name "email" :kind :helper}]))))
-  (testing "keyword names and an empty request"
-    (is (= ["status" "a/b"] (kernel/build-projection [{:name :status} {:name :a/b}])))
-    (is (= [] (kernel/build-projection []))))
-  (testing "malformed entries are rejected"
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/build-projection [{:name "x" :kind :mask}])))
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/build-projection [{:name 1}])))))
+(t/deftest build-projection-test
+  (t/testing "keeps allowed and helper names in first-seen order without duplicates"
+    (t/is (= ["id" "name" "pk"]
+             (kernel/build-projection [{:name "id" :kind :allowed}
+                                       {:name "name"}
+                                       {:name "id" :kind :helper}
+                                       {:name "pk" :kind :helper}]))))
+  (t/testing "drops statically denied and empty names"
+    (t/is (= ["id"]
+             (kernel/build-projection [{:name "salary" :kind :static-deny}
+                                       {:name "" :kind :allowed}
+                                       {:name "id" :kind :allowed}]))))
+  (t/testing "a name allowed by another entry is still projected"
+    (t/is (= ["email"]
+             (kernel/build-projection [{:name "email" :kind :static-deny}
+                                       {:name "email" :kind :helper}]))))
+  (t/testing "keyword names and an empty request"
+    (t/is (= ["status" "a/b"] (kernel/build-projection [{:name :status} {:name :a/b}])))
+    (t/is (= [] (kernel/build-projection []))))
+  (t/testing "malformed entries are rejected"
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/build-projection [{:name "x" :kind :mask}])))
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/build-projection [{:name 1}])))))
 
 
 (def gen-attr-req
@@ -175,27 +194,27 @@
 
 ;; BatchGetItem chunking
 
-(deftest chunk-batch-keys-test
-  (testing "no keys yield no requests"
-    (is (= [] (kernel/chunk-batch-keys []))))
-  (testing "keys are deduplicated in first-seen order"
-    (is (= [["a" "b" "c"]] (kernel/chunk-batch-keys ["a" "b" "a" "c" "b"]))))
-  (testing "250 distinct keys split into 100, 100, and 50"
+(t/deftest chunk-batch-keys-test
+  (t/testing "no keys yield no requests"
+    (t/is (= [] (kernel/chunk-batch-keys []))))
+  (t/testing "keys are deduplicated in first-seen order"
+    (t/is (= [["a" "b" "c"]] (kernel/chunk-batch-keys ["a" "b" "a" "c" "b"]))))
+  (t/testing "250 distinct keys split into 100, 100, and 50"
     (let [ks (mapv #(str "k" %) (range 250))
           chunks (kernel/chunk-batch-keys ks)]
-      (is (= [100 100 50] (mapv count chunks)))
-      (is (= ks (vec (apply concat chunks))))))
-  (testing "exactly 100 keys fit in one request"
-    (is (= [100] (mapv count (kernel/chunk-batch-keys (map str (range 100)))))))
-  (testing "max-batch-get-keys"
-    (is (= 100 kernel/max-batch-get-keys)))
-  (testing "dedup-keys and chunk-keys"
-    (is (= ["x" "y"] (kernel/dedup-keys ["x" "y" "x"])))
-    (is (= [["a" "b"] ["c"]] (kernel/chunk-keys 2 ["a" "b" "c"])))
-    (is (= [["a"] ["b"]] (kernel/chunk-keys 0 ["a" "b"]))))
-  (testing "malformed input is rejected"
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/chunk-batch-keys [1 2])))
-    (is (thrown? clojure.lang.ExceptionInfo (kernel/chunk-keys -1 ["a"])))))
+      (t/is (= [100 100 50] (mapv count chunks)))
+      (t/is (= ks (vec (apply concat chunks))))))
+  (t/testing "exactly 100 keys fit in one request"
+    (t/is (= [100] (mapv count (kernel/chunk-batch-keys (map str (range 100)))))))
+  (t/testing "max-batch-get-keys"
+    (t/is (= 100 kernel/max-batch-get-keys)))
+  (t/testing "dedup-keys and chunk-keys"
+    (t/is (= ["x" "y"] (kernel/dedup-keys ["x" "y" "x"])))
+    (t/is (= [["a" "b"] ["c"]] (kernel/chunk-keys 2 ["a" "b" "c"])))
+    (t/is (= [["a"] ["b"]] (kernel/chunk-keys 0 ["a" "b"]))))
+  (t/testing "malformed input is rejected"
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/chunk-batch-keys [1 2])))
+    (t/is (thrown? clojure.lang.ExceptionInfo (kernel/chunk-keys -1 ["a"])))))
 
 
 (def gen-keys

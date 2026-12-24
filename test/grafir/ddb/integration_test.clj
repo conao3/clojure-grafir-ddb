@@ -5,8 +5,9 @@
   (:require
     [clojure.data.json :as json]
     [clojure.string :as str]
-    [clojure.test :refer [deftest is testing use-fixtures]]
+    [clojure.test :as t]
     [grafir.core :as grafir]
+    [grafir.ddb.admin :as admin]
     [grafir.ddb.client :as client]
     [grafir.ddb.codec :as codec]
     [grafir.ddb.core :as grafir-ddb]
@@ -66,8 +67,8 @@
 
 (defn- create-table!
   []
-  (try (client/delete-table (ddb) {"TableName" fx/table}) (catch Exception _ nil))
-  (client/create-table
+  (try (admin/delete-table (ddb) {"TableName" fx/table}) (catch Exception _ nil))
+  (admin/create-table
     (ddb)
     {"TableName" fx/table
      "BillingMode" "PAY_PER_REQUEST"
@@ -77,8 +78,8 @@
                                 "KeySchema" [{"AttributeName" "gsi1pk" "KeyType" "HASH"}
                                              {"AttributeName" "gsi1sk" "KeyType" "RANGE"}]
                                 "Projection" {"ProjectionType" "ALL"}}]})
-  (try (client/delete-table (ddb) {"TableName" fx/num-table}) (catch Exception _ nil))
-  (client/create-table
+  (try (admin/delete-table (ddb) {"TableName" fx/num-table}) (catch Exception _ nil))
+  (admin/create-table
     (ddb)
     {"TableName" fx/num-table
      "BillingMode" "PAY_PER_REQUEST"
@@ -125,7 +126,10 @@
   [f]
   (let [endpoint (or (System/getenv "DYNAMODB_ENDPOINT")
                      (throw (ex-info "DYNAMODB_ENDPOINT is required for integration tests" {})))
-        c (client/make-client {:endpoint endpoint :timeout-ms 15000})
+        c (client/make-client {:endpoint endpoint
+                               :timeout-ms 15000
+                               :verify-crc32? true
+                               :allow-insecure-endpoint? (= "1" (System/getenv "GRAFIR_DDB_ALLOW_REMOTE_TESTS"))})
         _ (reset! state {:client c})
         compiled (fx/compile-schema {:adapter (grafir-ddb/adapter {:client c}) :client c})]
     (swap! state assoc :compiled compiled)
@@ -134,7 +138,7 @@
     (try (f) (finally (reset! state nil) (client/close! c)))))
 
 
-(use-fixtures :once with-table)
+(t/use-fixtures :once with-table)
 
 
 (defn- run
@@ -163,74 +167,74 @@
       (set (map #(get names %) (str/split pe #", "))))))
 
 
-(deftest ^:integration get-item-and-fail-closed
+(t/deftest ^:integration get-item-and-fail-closed
   (let [[res sent] (run "{ me { id name email } }" member)]
-    (is (= {:data {:me {:id "u-1" :name "Alice" :email "alice@example.com"}}} res))
-    (is (= ["GetItem"] (map first sent))))
-  (testing "a principal without :sub sends no request at all"
+    (t/is (= {:data {:me {:id "u-1" :name "Alice" :email "alice@example.com"}}} res))
+    (t/is (= ["GetItem"] (map first sent))))
+  (t/testing "a principal without :sub sends no request at all"
     (let [[res sent] (run "{ me { id } notes { id } }" {:user-id "u-1"})]
-      (is (= {:data {:me nil :notes []}} res))
-      (is (empty? sent)))))
+      (t/is (= {:data {:me nil :notes []}} res))
+      (t/is (empty? sent)))))
 
 
-(deftest ^:integration gsi-query-with-filter-row-authz-and-reserved-words
+(t/deftest ^:integration gsi-query-with-filter-row-authz-and-reserved-words
   (let [[res sent] (run "{ orgNotes(orgId: \"shared\", status: \"open\", limit: 200) { id name status data } }" member)
         expected (for [i (range note-count)
                        :when (and (even? i) (zero? (mod i 3)))]
                    {:id (pad4 i) :name (str "n-" i) :status "open" :data (str "d-" i)})
         [[op req]] sent]
-    (is (nil? (:errors res)))
-    (is (= (vec expected) (get-in res [:data :orgNotes])))
-    (is (= "Query" op))
-    (is (= "gsi1" (get req "IndexName")))
-    (is (str/includes? (get req "FilterExpression") " IN ("))
-    (is (every? #(re-matches #"#a\d+(, #a\d+)*" %) [(get req "ProjectionExpression")]))))
+    (t/is (nil? (:errors res)))
+    (t/is (= (vec expected) (get-in res [:data :orgNotes])))
+    (t/is (= "Query" op))
+    (t/is (= "gsi1" (get req "IndexName")))
+    (t/is (str/includes? (get req "FilterExpression") " IN ("))
+    (t/is (every? #(re-matches #"#a\d+(, #a\d+)*" %) [(get req "ProjectionExpression")]))))
 
 
-(deftest ^:integration masking
+(t/deftest ^:integration masking
   (let [q "{ notes(limit: 3) { id secret ownerEmail createdAt } }"
         [res sent] (run q member)
         [_ req] (first sent)]
-    (testing "static deny: never projected, masked to null"
-      (is (not (contains? (projected req) "secret")))
-      (is (every? nil? (map :secret (get-in res [:data :notes])))))
-    (testing "dynamic deny: projected, masked by Grafir per record"
-      (is (= ["owner-0@example.com" nil nil] (map :ownerEmail (get-in res [:data :notes])))))
-    (is (= "2026-01-01T00:00:00Z" (get-in res [:data :notes 0 :createdAt])))
-    (testing "an admin reads the statically allowed field"
+    (t/testing "static deny: never projected, masked to null"
+      (t/is (not (contains? (projected req) "secret")))
+      (t/is (every? nil? (map :secret (get-in res [:data :notes])))))
+    (t/testing "dynamic deny: projected, masked by Grafir per record"
+      (t/is (= ["owner-0@example.com" nil nil] (map :ownerEmail (get-in res [:data :notes])))))
+    (t/is (= "2026-01-01T00:00:00Z" (get-in res [:data :notes 0 :createdAt])))
+    (t/testing "an admin reads the statically allowed field"
       (let [[res sent] (run q (assoc member :roles #{:admin}))]
-        (is (contains? (projected (second (first sent))) "secret"))
-        (is (= ["s-0" "s-1" "s-2"] (map :secret (get-in res [:data :notes]))))))))
+        (t/is (contains? (projected (second (first sent))) "secret"))
+        (t/is (= ["s-0" "s-1" "s-2"] (map :secret (get-in res [:data :notes]))))))))
 
 
-(deftest ^:integration row-authz-over-arguments-and-aliases
+(t/deftest ^:integration row-authz-over-arguments-and-aliases
   (let [[res sent] (run "{ notesByOwner(email: \"owner-5@example.com\") { id } }" member)]
-    (is (= {:data {:notesByOwner [{:id "0005"}]}} res))
-    (is (contains? (projected (second (first sent))) "owner_email"))))
+    (t/is (= {:data {:notesByOwner [{:id "0005"}]}} res))
+    (t/is (contains? (projected (second (first sent))) "owner_email"))))
 
 
-(deftest ^:integration json-attr-payload
+(t/deftest ^:integration json-attr-payload
   (let [[res _] (run "{ account(id: \"acc-1\") { id status displayName plan seats } }" member)]
-    (is (= {:data {:account {:id "acc-1" :status "active" :displayName "Acme" :plan "pro" :seats 5}}} res))))
+    (t/is (= {:data {:account {:id "acc-1" :status "active" :displayName "Acme" :plan "pro" :seats 5}}} res))))
 
 
-(deftest ^:integration batch-get-over-100-parent-keys
+(t/deftest ^:integration batch-get-over-100-parent-keys
   (let [[res sent] (run "{ notes(limit: 200) { id author { name } } }" member)
         notes (get-in res [:data :notes])
         batches (filter #(= "BatchGetItem" (first %)) sent)]
-    (is (nil? (:errors res)))
-    (is (= note-count (count notes)))
-    (is (= "Alice" (get-in notes [0 :author :name])))
-    (is (= (for [i (range 1 note-count)] (str "Author " i)) (map #(get-in % [:author :name]) (rest notes))))
-    (testing "125 distinct keys are sent as chunks of 100 and 25"
-      (is (= [100 25] (map #(count (get-in (second %) ["RequestItems" fx/table "Keys"])) batches))))))
+    (t/is (nil? (:errors res)))
+    (t/is (= note-count (count notes)))
+    (t/is (= "Alice" (get-in notes [0 :author :name])))
+    (t/is (= (for [i (range 1 note-count)] (str "Author " i)) (map #(get-in % [:author :name]) (rest notes))))
+    (t/testing "125 distinct keys are sent as chunks of 100 and 25"
+      (t/is (= [100 25] (map #(count (get-in (second %) ["RequestItems" fx/table "Keys"])) batches))))))
 
 
-(deftest ^:integration child-query-relation
+(t/deftest ^:integration child-query-relation
   (let [[res sent] (run "{ notes(limit: 3) { id comments { id body } } }" member)]
-    (is (= [["0000-C#1" "0000-C#2" "0000-C#3"] ["0001-C#1"] []]
-           (map #(mapv :id (:comments %)) (get-in res [:data :notes]))))
-    (is (= 4 (count (filter #(= "Query" (first %)) sent))) "one parent Query and one per parent")))
+    (t/is (= [["0000-C#1" "0000-C#2" "0000-C#3"] ["0001-C#1"] []]
+             (map #(mapv :id (:comments %)) (get-in res [:data :notes]))))
+    (t/is (= 4 (count (filter #(= "Query" (first %)) sent))) "one parent Query and one per parent")))
 
 
 (defn- page-through
@@ -248,29 +252,29 @@
         pages))))
 
 
-(deftest ^:integration connection-pagination
-  (testing "unfiltered pages"
+(t/deftest ^:integration connection-pagination
+  (t/testing "unfiltered pages"
     (let [pages (page-through "query($after: String) { notesPage(first: 50, after: $after) {
                                  edges { cursor node { id } } pageInfo { hasNextPage hasPreviousPage endCursor } } }"
                               (fn [after] {:after after}))]
-      (is (every? nil? (map :errors pages)))
-      (is (= [50 50 25] (map (comp count :ids) pages)))
-      (is (= [true true false] (map #(get-in % [:page-info :hasNextPage]) pages)))
-      (is (= [false true true] (map #(get-in % [:page-info :hasPreviousPage]) pages)))
-      (is (= (map pad4 (range note-count)) (mapcat :ids pages)))))
-  (testing "filtered pages stay within :ddb/max-pages Query calls per request"
+      (t/is (every? nil? (map :errors pages)))
+      (t/is (= [50 50 25] (map (comp count :ids) pages)))
+      (t/is (= [true true false] (map #(get-in % [:page-info :hasNextPage]) pages)))
+      (t/is (= [false true true] (map #(get-in % [:page-info :hasPreviousPage]) pages)))
+      (t/is (= (map pad4 (range note-count)) (mapcat :ids pages)))))
+  (t/testing "filtered pages stay within :ddb/max-pages Query calls per request"
     (let [pages (page-through "query($after: String) { notesPageByStatus(first: 10, status: \"open\", after: $after) {
                                  edges { node { id status } } pageInfo { hasNextPage endCursor } } }"
                               (fn [after] {:after after}))
           ids (mapcat :ids pages)]
-      (is (every? nil? (map :errors pages)))
-      (is (every? #(<= 1 % 2) (map :queries pages)))
-      (is (every? #(<= % 10) (map (comp count :ids) pages)))
-      (is (= (map pad4 (filter even? (range note-count))) ids) "every open note exactly once, in order")
-      (is (false? (get-in (peek pages) [:page-info :hasNextPage]))))))
+      (t/is (every? nil? (map :errors pages)))
+      (t/is (every? #(<= 1 % 2) (map :queries pages)))
+      (t/is (every? #(<= % 10) (map (comp count :ids) pages)))
+      (t/is (= (map pad4 (filter even? (range note-count))) ids) "every open note exactly once, in order")
+      (t/is (false? (get-in (peek pages) [:page-info :hasNextPage]))))))
 
 
-(deftest ^:integration index-cursor-and-capacity-telemetry
+(t/deftest ^:integration index-cursor-and-capacity-telemetry
   (let [q "query($after: String) { orgNotesPage(first: 2, after: $after) {
              edges { node { id } } pageInfo { endCursor hasNextPage } } }"
         capacity (atom [])
@@ -280,21 +284,21 @@
         cursor (get-in res [:data :orgNotesPage :pageInfo :endCursor])
         key (codec/decode-cursor cursor)
         [next-res next-sent] (run q member {:variables {:after cursor}})]
-    (is (= ["0000" "0001"] (nodes res)))
-    (is (true? (get-in res [:data :orgNotesPage :pageInfo :hasNextPage])))
-    (is (= ["0002" "0003"] (nodes next-res)))
-    (is (= #{"pk" "sk" "gsi1pk" "gsi1sk"} (set (keys key))))
-    (is (= key (get (second (first next-sent)) "ExclusiveStartKey")))
-    (is (= "INDEXES" (get (second (first sent)) "ReturnConsumedCapacity")))
-    (is (= [["Query" fx/table]]
-           (mapv (fn [[op entry]] [op (get entry "TableName")]) @capacity)))
-    (testing "an index cursor missing part of the base table key fails before I/O"
+    (t/is (= ["0000" "0001"] (nodes res)))
+    (t/is (true? (get-in res [:data :orgNotesPage :pageInfo :hasNextPage])))
+    (t/is (= ["0002" "0003"] (nodes next-res)))
+    (t/is (= #{"pk" "sk" "gsi1pk" "gsi1sk"} (set (keys key))))
+    (t/is (= key (get (second (first next-sent)) "ExclusiveStartKey")))
+    (t/is (= "INDEXES" (get (second (first sent)) "ReturnConsumedCapacity")))
+    (t/is (= [["Query" fx/table]]
+             (mapv (fn [[op entry]] [op (get entry "TableName")]) @capacity)))
+    (t/testing "an index cursor missing part of the base table key fails before I/O"
       (let [[res sent] (run q member {:variables {:after (codec/encode-cursor (dissoc key "sk"))}})]
-        (is (= "BAD_USER_INPUT" (get-in res [:errors 0 :extensions :code])))
-        (is (empty? sent))))))
+        (t/is (= "BAD_USER_INPUT" (get-in res [:errors 0 :extensions :code])))
+        (t/is (empty? sent))))))
 
 
-(deftest ^:integration attribute-value-round-trip
+(t/deftest ^:integration attribute-value-round-trip
   (let [key {:pk "CODEC#test" :sk "META"}
         binary (.getBytes "data" "UTF-8")
         payload {:nested {:ns/value [nil false 2.50M]}
@@ -305,43 +309,43 @@
         _ (put! (merge key payload))
         raw (get (client/get-item (ddb) {"TableName" fx/table "Key" (codec/encode-item key)}) "Item")
         item (codec/decode-item raw)]
-    (is (= (merge key (select-keys payload [:nested :tags]))
-           (select-keys item [:pk :sk :nested :tags])))
-    (is (= #{1 2.5M} (:numbers item)))
-    (is (= (vec binary) (vec (:blob item))))
-    (is (= [(vec binary)] (mapv vec (:blobs item))))))
+    (t/is (= (merge key (select-keys payload [:nested :tags]))
+             (select-keys item [:pk :sk :nested :tags])))
+    (t/is (= #{1 2.5M} (:numbers item)))
+    (t/is (= (vec binary) (vec (:blob item))))
+    (t/is (= [(vec binary)] (mapv vec (:blobs item))))))
 
 
-(deftest ^:integration mutation-then-ddb-selection
+(t/deftest ^:integration mutation-then-ddb-selection
   (let [ctx {:sub "u-3" :roles #{:member}}
         [res sent] (run "mutation { createNote(id: \"9000\", title: \"New\", authorId: \"a-0007\") {
                            id title author { name } comments { body } } }"
                         ctx)]
-    (testing "child steps key the raw written item by attribute (note_id, author_id)"
-      (is (= {:data {:createNote {:id "9000" :title "New" :author {:name "Author 7"}
-                                  :comments [{:body "comment 9000 C#1"}]}}}
-             res))
-      (is (= #{"BatchGetItem" "Query"} (set (map first sent)))))
+    (t/testing "child steps key the raw written item by attribute (note_id, author_id)"
+      (t/is (= {:data {:createNote {:id "9000" :title "New" :author {:name "Author 7"}
+                                    :comments [{:body "comment 9000 C#1"}]}}}
+               res))
+      (t/is (= #{"BatchGetItem" "Query"} (set (map first sent)))))
     (let [[res _] (run "{ notes { id title } }" ctx)]
-      (is (= [{:id "9000" :title "New"}] (get-in res [:data :notes]))))))
+      (t/is (= [{:id "9000" :title "New"}] (get-in res [:data :notes]))))))
 
 
-(deftest ^:integration database-errors-are-masked
+(t/deftest ^:integration database-errors-are-masked
   (let [errors (atom [])
         [res _] (run "{ missingTable { id } }" member {:on-error #(swap! errors conj %)})]
-    (is (= "Internal server error" (get-in res [:errors 0 :message])))
-    (is (= "INTERNAL_SERVER_ERROR" (get-in res [:errors 0 :extensions :code])))
-    (is (not (str/includes? (pr-str res) "ResourceNotFound")))
+    (t/is (= "Internal server error" (get-in res [:errors 0 :message])))
+    (t/is (= "INTERNAL_SERVER_ERROR" (get-in res [:errors 0 :extensions :code])))
+    (t/is (not (str/includes? (pr-str res) "ResourceNotFound")))
     (let [t (:throwable (first @errors))]
-      (is (= 1 (count @errors)))
-      (is (= "Database query failed" (ex-message t)))
-      (is (= {:grafir/error :ddb-error :grafir/error-kind :database :error-type "ResourceNotFoundException"}
-             (select-keys (ex-data t) [:grafir/error :grafir/error-kind :error-type])))
-      (is (nil? (:grafir/public? (ex-data t))))
-      (is (str/includes? (ex-message (ex-cause t)) "ResourceNotFoundException")))))
+      (t/is (= 1 (count @errors)))
+      (t/is (= "Database query failed" (ex-message t)))
+      (t/is (= {:grafir/error :ddb-error :grafir/error-kind :database :error-type "ResourceNotFoundException"}
+               (select-keys (ex-data t) [:grafir/error :grafir/error-kind :error-type])))
+      (t/is (nil? (:grafir/public? (ex-data t))))
+      (t/is (str/includes? (ex-message (ex-cause t)) "ResourceNotFoundException")))))
 
 
-(deftest ^:integration lambda-api-gateway-v2-end-to-end
+(t/deftest ^:integration lambda-api-gateway-v2-end-to-end
   (let [handler (lambda/ring-lambda-handler {:schema (compiled) :timeout-ms 20000})
         event (fn [claims body]
                 {"version" "2.0"
@@ -354,57 +358,57 @@
                  "isBase64Encoded" false})
         resp (handler (event {"sub" "u-1"} (json/write-str {:query "{ me { id name } notes(limit: 2) { id author { name } } }"}))
                       {:deadline-ms (+ (System/currentTimeMillis) 30000)})]
-    (is (= 200 (get resp "statusCode")))
-    (is (= {"data" {"me" {"id" "u-1" "name" "Alice"}
-                    "notes" [{"id" "0000" "author" {"name" "Alice"}}
-                             {"id" "0001" "author" {"name" "Author 1"}}]}}
-           (json/read-str (get resp "body"))))
-    (testing "no authorizer claims: UNAUTHENTICATED"
+    (t/is (= 200 (get resp "statusCode")))
+    (t/is (= {"data" {"me" {"id" "u-1" "name" "Alice"}
+                      "notes" [{"id" "0000" "author" {"name" "Alice"}}
+                               {"id" "0001" "author" {"name" "Author 1"}}]}}
+             (json/read-str (get resp "body"))))
+    (t/testing "no authorizer claims: UNAUTHENTICATED"
       (let [resp (handler (event nil (json/write-str {:query "{ me { id } }"})) nil)
             body (json/read-str (get resp "body"))]
-        (is (= "UNAUTHENTICATED" (get-in body ["errors" 0 "extensions" "code"])))))))
+        (t/is (= "UNAUTHENTICATED" (get-in body ["errors" 0 "extensions" "code"])))))))
 
 
-(deftest ^:integration numeric-keys-and-consistent-read
-  (testing "ConsistentRead GetItem"
+(t/deftest ^:integration numeric-keys-and-consistent-read
+  (t/testing "ConsistentRead GetItem"
     (let [[res sent] (run "{ meConsistent { id name } }" member)]
-      (is (= {:data {:meConsistent {:id "u-1" :name "Alice"}}} res))
-      (is (true? (get (second (first sent)) "ConsistentRead")))))
-  (testing "numeric PK/SK GetItem, child BatchGetItem, and Connection cursor pagination"
+      (t/is (= {:data {:meConsistent {:id "u-1" :name "Alice"}}} res))
+      (t/is (true? (get (second (first sent)) "ConsistentRead")))))
+  (t/testing "numeric PK/SK GetItem, child BatchGetItem, and Connection cursor pagination"
     (let [[res sent] (run "{ metric(tenant: 7, seq: \"2\") { seq value shard { label } } }" member)]
-      (is (= {:data {:metric {:seq 2 :value "v2" :shard {:label "Shard B"}}}} res))
-      (is (true? (get (second (first sent)) "ConsistentRead"))))
+      (t/is (= {:data {:metric {:seq 2 :value "v2" :shard {:label "Shard B"}}}} res))
+      (t/is (true? (get (second (first sent)) "ConsistentRead"))))
     (let [q "query($after: String) { metricsPage(tenant: 7, first: 2, after: $after) {
                edges { node { seq value shard { label } } }
                pageInfo { hasNextPage endCursor } } }"
           [p1 _] (run q member)
           c1 (get-in p1 [:data :metricsPage :pageInfo :endCursor])
           [p2 _] (run q member {:variables {:after c1}})]
-      (is (= [1 2] (mapv #(get-in % [:node :seq]) (get-in p1 [:data :metricsPage :edges]))))
-      (is (= ["Shard A" "Shard B"] (mapv #(get-in % [:node :shard :label]) (get-in p1 [:data :metricsPage :edges]))))
-      (is (true? (get-in p1 [:data :metricsPage :pageInfo :hasNextPage])))
-      (is (= [3] (mapv #(get-in % [:node :seq]) (get-in p2 [:data :metricsPage :edges]))))
-      (is (false? (get-in p2 [:data :metricsPage :pageInfo :hasNextPage]))))
+      (t/is (= [1 2] (mapv #(get-in % [:node :seq]) (get-in p1 [:data :metricsPage :edges]))))
+      (t/is (= ["Shard A" "Shard B"] (mapv #(get-in % [:node :shard :label]) (get-in p1 [:data :metricsPage :edges]))))
+      (t/is (true? (get-in p1 [:data :metricsPage :pageInfo :hasNextPage])))
+      (t/is (= [3] (mapv #(get-in % [:node :seq]) (get-in p2 [:data :metricsPage :edges]))))
+      (t/is (false? (get-in p2 [:data :metricsPage :pageInfo :hasNextPage]))))
     (let [[bad sent] (run "{ metric(tenant: 7, seq: \"not-a-number\") { seq } }" member)]
-      (is (= "BAD_USER_INPUT" (get-in bad [:errors 0 :extensions :code])))
-      (is (empty? sent)))))
+      (t/is (= "BAD_USER_INPUT" (get-in bad [:errors 0 :extensions :code])))
+      (t/is (empty? sent)))))
 
 
-(deftest ^:integration filter-operators-three-state-matrix
+(t/deftest ^:integration filter-operators-three-state-matrix
   (let [ctx {:sub "u-matrix" :roles #{:member}}
         ids-for (fn [filter-map]
                   (let [[res _] (run "query($f: NoteFilter) { notes(filter: $f) { id } }"
                                      ctx {:variables {:f filter-map}})]
-                    (is (nil? (:errors res)))
+                    (t/is (nil? (:errors res)))
                     (mapv :id (get-in res [:data :notes]))))]
-    (is (= ["m-absent" "m-null"] (ids-for {:tag {:isNull true}})))
-    (is (= ["m-alpha" "m-beta"] (ids-for {:tag {:isNull false}})))
-    (is (= ["m-null" "m-alpha" "m-beta"] (ids-for {:tag {:exists true}})))
-    (is (= ["m-absent"] (ids-for {:tag {:exists false}})))
-    (is (= ["m-absent" "m-null" "m-beta"] (ids-for {:tag {:ne "alpha"}})))))
+    (t/is (= ["m-absent" "m-null"] (ids-for {:tag {:isNull true}})))
+    (t/is (= ["m-alpha" "m-beta"] (ids-for {:tag {:isNull false}})))
+    (t/is (= ["m-null" "m-alpha" "m-beta"] (ids-for {:tag {:exists true}})))
+    (t/is (= ["m-absent"] (ids-for {:tag {:exists false}})))
+    (t/is (= ["m-absent" "m-null" "m-beta"] (ids-for {:tag {:ne "alpha"}})))))
 
 
-(deftest ^:integration max-pages-gap-resumes-from-end-cursor
+(t/deftest ^:integration max-pages-gap-resumes-from-end-cursor
   (let [ctx {:sub "u-sparse" :roles #{:member}}
         q "query($after: String) { notesSparsePage(first: 2, tag: \"rare\", after: $after) {
              edges { node { id } }
@@ -420,20 +424,20 @@
                   (if (and (get-in conn [:pageInfo :hasNextPage]) (< (count acc) 20))
                     (recur (get-in conn [:pageInfo :endCursor]) acc)
                     acc)))]
-    (is (every? nil? (map :errors pages)))
-    (is (every? #(<= 1 % 2) (map :queries pages)))
-    (testing "the first request exhausts max-pages with zero matches, nil startCursor, and a resumable endCursor"
-      (is (= [] (:ids (first pages))))
-      (is (true? (get-in (first pages) [:page-info :hasNextPage])))
-      (is (nil? (get-in (first pages) [:page-info :startCursor])))
-      (is (string? (get-in (first pages) [:page-info :endCursor]))))
-    (is (= ["0014" "0023"] (vec (mapcat :ids pages))))
-    (is (false? (get-in (peek pages) [:page-info :hasNextPage])))))
+    (t/is (every? nil? (map :errors pages)))
+    (t/is (every? #(<= 1 % 2) (map :queries pages)))
+    (t/testing "the first request exhausts max-pages with zero matches, nil startCursor, and a resumable endCursor"
+      (t/is (= [] (:ids (first pages))))
+      (t/is (true? (get-in (first pages) [:page-info :hasNextPage])))
+      (t/is (nil? (get-in (first pages) [:page-info :startCursor])))
+      (t/is (string? (get-in (first pages) [:page-info :endCursor]))))
+    (t/is (= ["0014" "0023"] (vec (mapcat :ids pages))))
+    (t/is (false? (get-in (peek pages) [:page-info :hasNextPage])))))
 
 
-(deftest ^:integration non-connection-filtered-list-truncates-at-page-budget
-  (testing "a non-connection :many query stops at its Limit/max-pages budget without refilling beyond it"
+(t/deftest ^:integration non-connection-filtered-list-truncates-at-page-budget
+  (t/testing "a non-connection :many query stops at its Limit/max-pages budget without refilling beyond it"
     (let [[res sent] (run "{ orgNotes(orgId: \"shared\", limit: 2) { id } }" member)]
-      (is (nil? (:errors res)))
-      (is (<= (count (get-in res [:data :orgNotes])) 2))
-      (is (<= (count sent) 5)))))
+      (t/is (nil? (:errors res)))
+      (t/is (<= (count (get-in res [:data :orgNotes])) 2))
+      (t/is (<= (count sent) 5)))))

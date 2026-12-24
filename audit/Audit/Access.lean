@@ -5,19 +5,25 @@ open Plausible GrafirDdb.Access
 
 set_option assay.failOnHole true
 
-/-! Strings come from a small alphabet that includes the empty string, so that duplicate keys,
-empty attribute names, and empty key templates are frequent. -/
+/-! Strings come from a small alphabet that includes the empty string and whitespace-only strings,
+so that duplicate keys, empty attribute names, empty key templates, and blank operands are
+frequent. -/
 
-instance (priority := high) : Arbitrary String := ⟨Gen.elements ["a", "b", "ab", ""] (by decide)⟩
+instance (priority := high) : Arbitrary String :=
+  ⟨Gen.elements ["a", "b", "ab", "", " ", "\t ", " a"] (by decide)⟩
 
 #assay GrafirDdb.Access.evalTemplate GrafirDdb.Access.joinParts GrafirDdb.Access.KeyPart.text
-  GrafirDdb.Access.KeyPart.isMissing using
+  GrafirDdb.Access.KeyPart.isMissing GrafirDdb.Access.isBlank GrafirDdb.Access.isBlankCode using
   GrafirDdb.Access.evalTemplate_spec GrafirDdb.Access.evalTemplate_none_of_missing
-  GrafirDdb.Access.evalTemplate_prefix_missing GrafirDdb.Access.evalTemplate_empty
+  GrafirDdb.Access.evalTemplate_prefix_missing GrafirDdb.Access.evalTemplate_prefix_blank
+  GrafirDdb.Access.evalTemplate_empty
   GrafirDdb.Access.evalTemplate_nonempty GrafirDdb.Access.evalTemplate_all_present
   GrafirDdb.Access.KeyPart.text_lit GrafirDdb.Access.KeyPart.text_dyn
-  GrafirDdb.Access.KeyPart.isMissing_iff GrafirDdb.Access.joinParts_eq
-  GrafirDdb.Access.any_isMissing_iff
+  GrafirDdb.Access.KeyPart.isMissing_eq GrafirDdb.Access.KeyPart.isMissing_lit
+  GrafirDdb.Access.KeyPart.isMissing_none GrafirDdb.Access.KeyPart.isMissing_blank
+  GrafirDdb.Access.joinParts_eq GrafirDdb.Access.any_isMissing_eq
+  GrafirDdb.Access.isBlankCode_iff GrafirDdb.Access.isBlankCode_boundaries
+  GrafirDdb.Access.isBlank_iff GrafirDdb.Access.isBlank_empty
 
 #assay GrafirDdb.Access.validateAccess using
   GrafirDdb.Access.validateAccess_spec GrafirDdb.Access.validateAccess_rejects_scan

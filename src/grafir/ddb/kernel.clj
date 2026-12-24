@@ -5,7 +5,8 @@
 
   Each function validates and lowers its input into the shapes of the Lean
   functions, calls the generated code, and lifts the result back into plain
-  Clojure data. The decisions themselves (fail-closed key templates, `Scan`
+  Clojure data. The decisions themselves (fail-closed key templates, including
+  which operand values count as missing, `Scan`
   rejection, projection non-interference, and 100-key `BatchGetItem` chunking)
   are made by the generated code only."
   (:require
@@ -22,13 +23,25 @@
 
 ;; Key templates
 
+(defn- collection?
+  [v]
+  (or (coll? v)
+      (instance? java.util.Collection v)
+      (instance? java.util.Map v)
+      (.isArray (class v))))
+
+
 (defn- operand-string
-  "The key text of a present dynamic operand. Keywords contribute their name
-  (with namespace), other values their `str`."
+  "The key text of a non-nil dynamic operand. Keywords contribute their name
+  (with namespace), other scalars their `str`. A collection (map, vector,
+  set, sequence, or array) has no key text and is rejected."
   ^String [v]
   (cond
     (string? v) v
     (keyword? v) (subs (str v) 1)
+    (collection? v) (throw (ex-info "Key template operand must be a scalar, not a collection"
+                                    {:grafir/error :invalid-ddb-key-operand
+                                     :operand-type (.getName (class v))}))
     :else (str v)))
 
 
@@ -42,14 +55,22 @@
                           {:part part}))))
 
 
+(defn operand-missing?
+  "Whether the dynamic operand value `v` is missing: `nil`, or a value whose
+  key text is empty or whitespace only. Collections are rejected."
+  [v]
+  (boolean (access/key-part-is-missing (lower-key-part {:value v}))))
+
+
 (defn eval-template
   "Evaluate a key template fail-closed.
 
   `parts` is a sequence whose elements are string literals or dynamic operands
   `{:value v}`. Returns the concatenated key string, or `nil` when the template
-  is empty, any operand value is `nil` (missing), or the key would be empty.
-  A template such as `[\"U#\" {:value nil}]` therefore yields `nil`, never
-  `\"U#\"`."
+  is empty, any operand is missing (`nil`, empty, or whitespace only), or the
+  key would be empty. Templates such as `[\"U#\" {:value nil}]` and
+  `[\"U#\" {:value \"  \"}]` therefore yield `nil`, never `\"U#\"`. A
+  collection operand throws `:invalid-ddb-key-operand`."
   [parts]
   (access/eval-template (mapv lower-key-part parts)))
 

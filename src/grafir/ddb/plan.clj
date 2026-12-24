@@ -35,6 +35,12 @@
   5)
 
 
+(def default-max-parents
+  "Default bound on the distinct parent keys (one `Query` series each) of one
+  child query step."
+  1000)
+
+
 (def default-max-in-values
   "Default maximum number of values of an `:in` filter."
   100)
@@ -64,7 +70,7 @@
   #{:ddb/table :ddb/op :ddb/pk :ddb/sk :ddb/pk-attr :ddb/sk-attr :ddb/index :ddb/pk-type
     :ddb/sk-type :ddb/args :ddb/filters :ddb/row-authz :ddb/connection? :ddb/max-pages
     :ddb/scan-forward :ddb/max-in-values :ddb/table-key-attrs :ddb/consistent-read?
-    :ddb/page-size :ddb/return-consumed-capacity})
+    :ddb/page-size :ddb/return-consumed-capacity :ddb/max-parents})
 
 
 (defn- schema-error
@@ -171,12 +177,6 @@
     (get args (name k))))
 
 
-(defn- present
-  "Blank strings count as missing operands, so `\"U#\" + \"\"` fails closed."
-  [v]
-  (if (and (string? v) (str/blank? v)) nil v))
-
-
 (defn bind-template
   "Bind the `:ctx/*` and `:arg/*` operands of `parts` for the kernel, keeping
   `{:parent k}` operands for execution time."
@@ -184,15 +184,26 @@
   (mapv (fn [p]
           (cond
             (contains? p :lit) (:lit p)
-            (contains? p :ctx) {:value (present (read-ctx ctx (:ctx p)))}
-            (contains? p :arg) {:value (present (read-arg args (:arg p)))}
+            (contains? p :ctx) {:value (read-ctx ctx (:ctx p))}
+            (contains? p :arg) {:value (read-arg args (:arg p))}
             :else p))
         parts))
 
 
-(defn- missing-static-operand?
-  [bound]
-  (boolean (some #(and (map? %) (contains? % :value) (nil? (:value %))) bound)))
+(defn- missing-operands
+  "The `:ctx/*` and `:arg/*` operand names of `parts` whose value the kernel
+  counts as missing (`nil`, empty, or whitespace only). Names only, never
+  values."
+  [parts ctx args]
+  (into (sorted-set)
+        (keep (fn [p]
+                (cond
+                  (contains? p :ctx) (when (kernel/operand-missing? (read-ctx ctx (:ctx p)))
+                                       (:ctx p))
+                  (contains? p :arg) (when (kernel/operand-missing? (read-arg args (:arg p)))
+                                       (keyword "arg" (name (:arg p))))
+                  :else nil)))
+        parts))
 
 
 (defn- parent-operand?
@@ -209,7 +220,7 @@
    (kernel/eval-template
      (mapv (fn [p]
              (if (and (map? p) (contains? p :parent))
-               {:value (present (get parent-row (:parent p)))}
+               {:value (get parent-row (:parent p))}
                p))
            bound))))
 
@@ -375,8 +386,92 @@
                             :arg ak})))))
 
 
+(defn connection-node-type-def
+  "The node type of a Relay-style connection type (`edges { node }`), or nil.
+  Works on both raw and compiled type definitions."
+  [conn-type-def all-types]
+  (let [edges (get-in conn-type-def [:fields :edges])
+        edge-def (when edges (get all-types (schema/unwrap-type (:type edges))))
+        node (get-in edge-def [:fields :node])]
+    (when node
+      (get all-types (schema/unwrap-type (:type node))))))
+
+
+(defn- raw-object-type
+  "The raw definition of object type `k`, or nil."
+  [all-types k]
+  (let [t (get all-types k)]
+    (when (contains? #{nil :object} (:kind t)) t)))
+
+
+(defn- readable-names
+  "The attribute names (strings) that a decoded row of an object type can
+  carry: its attribute fields and their `:ddb/attr` aliases, `:ddb/attrs`, and
+  the table key attributes. Resolver and access fields are not attributes."
+  [type-def]
+  (into (into #{} (keep attr-string)
+              (concat [(or (:ddb/pk-attr type-def) "pk") (or (:ddb/sk-attr type-def) "sk")]
+                      (:ddb/table-key-attrs type-def)
+                      (:ddb/attrs type-def)))
+        (mapcat (fn [[fk fdef]]
+                  (when-not (or (access-field? fdef)
+                                (true? (get-in fdef [:adapter-meta :ddb/access?]))
+                                (resolver-field? fdef))
+                    (let [attr (or (:ddb/attr fdef) (get-in fdef [:adapter-meta :ddb/attr]))]
+                      [(attr-string fk) (or (attr-string attr) (attr-string fk))]))))
+        (:fields type-def)))
+
+
+(defn- undeclared
+  "The sorted record fields of `ks` that `type-def` does not declare."
+  [type-def ks]
+  (let [readable (readable-names type-def)]
+    (vec (sort-by str (remove #(contains? readable (attr-string %)) ks)))))
+
+
+(defn- validate-target!
+  "Compile-time checks of an access field against the raw definitions of its
+  target, node, and parent types. Types unknown to `all-types` are left to
+  Grafir's own reference check."
+  [all-types type-name field-def {:keys [where connection? parents row-fields]}]
+  (when all-types
+    (let [target-name (schema/unwrap-type (:type field-def))
+          target (get all-types target-name)
+          node (if connection?
+                 (connection-node-type-def target all-types)
+                 target)
+          node-name (if (and connection? node)
+                      (let [edge (get all-types (schema/unwrap-type (get-in target [:fields :edges :type])))]
+                        (schema/unwrap-type (get-in edge [:fields :node :type])))
+                      target-name)
+          node-def (raw-object-type all-types node-name)]
+      (when target
+        (when (and connection? (nil? node))
+          (throw (schema-error (str ":ddb/connection? field " where " must return a type with edges { node }")
+                               {:grafir/error :invalid-connection-type
+                                :type target-name})))
+        (when-not (or (contains? field-def :ddb/table) (contains? node-def :ddb/table))
+          (throw (schema-error (str ":ddb field " where " has no :ddb/table (on the field or its type "
+                                    (name node-name) ")")
+                               {:grafir/error :missing-ddb-table
+                                :type node-name})))
+        (when node-def
+          (when-let [missing (seq (undeclared node-def row-fields))]
+            (throw (schema-error (str ":ddb/row-authz on " where " reads " (pr-str (vec missing))
+                                      ", declared neither in :fields nor in :ddb/attrs of " (name node-name))
+                                 {:grafir/error :undeclared-ddb-attr
+                                  :type node-name
+                                  :attrs (vec missing)})))))
+      (when-let [missing (seq (undeclared (get all-types type-name) parents))]
+        (throw (schema-error (str ":ddb field " where " references " (pr-str (mapv #(keyword "parent" (name %)) missing))
+                                  ", declared neither in :fields nor in :ddb/attrs of " (name type-name))
+                             {:grafir/error :unknown-ddb-parent-key
+                              :type type-name
+                              :attrs (vec missing)}))))))
+
+
 (defn- compile-access-meta
-  [type-name field-name field-def {:keys [policies]}]
+  [type-name field-name field-def {:keys [policies all-types]}]
   (let [where (str (name type-name) "." (name field-name))
         explicit-op (:ddb/op field-def)
         _ (when (= :scan explicit-op)
@@ -487,6 +582,12 @@
             (throw (schema-error (str ":ddb/scan-forward on " where " must be a boolean")
                                  {:grafir/error :invalid-ddb-scan-forward
                                   :ddb/scan-forward scan-forward})))
+        max-parents (when (contains? field-def :ddb/max-parents)
+                      (positive-int! (:ddb/max-parents field-def) :ddb/max-parents where))
+        _ (when (and max-parents (not (and (seq parents) (= :query op))))
+            (throw (schema-error (str ":ddb/max-parents on " where " needs a :query field with a :parent/* key")
+                                 {:grafir/error :invalid-ddb-max-parents
+                                  :ddb/max-parents max-parents})))
         key-type! (fn [k]
                     (let [t (get field-def k :S)]
                       (when-not (contains? #{:S :N} t)
@@ -494,7 +595,12 @@
                       t))
         table (:ddb/table field-def)
         _ (when (and (some? table) (or (not (string? table)) (str/blank? table)))
-            (throw (schema-error (str ":ddb/table on " where " must be a non-empty string") {:table table})))]
+            (throw (schema-error (str ":ddb/table on " where " must be a non-empty string") {:table table})))
+        _ (validate-target! all-types type-name field-def
+                            {:where where
+                             :connection? (true? connection?)
+                             :parents parents
+                             :row-fields (when (some? row-authz) (auth/required-fields row-authz policies))})]
     (cond-> {:ddb/access? true
              :ddb/op op
              :ddb/pk pk
@@ -506,6 +612,7 @@
       (some? table) (assoc :ddb/table table)
       (some? sk) (assoc :ddb/sk sk :ddb/sk-form (:ddb/sk field-def))
       (seq parents) (assoc :ddb/parent-key (first parents))
+      (and (seq parents) (= :query op)) (assoc :ddb/max-parents (or max-parents default-max-parents))
       (contains? field-def :ddb/pk-attr) (assoc :ddb/pk-attr (valid-attr! (:ddb/pk-attr field-def) where))
       (contains? field-def :ddb/sk-attr) (assoc :ddb/sk-attr (valid-attr! (:ddb/sk-attr field-def) where))
       (contains? field-def :ddb/table-key-attrs) (assoc :ddb/table-key-attrs
@@ -530,7 +637,11 @@
   every GraphQL argument must be interpreted by the planner (reserved
   pagination, filter, and sort arguments) or mapped by a key template or
   `:ddb/args`. Other non-resolver fields read an attribute (`:ddb/attr`) and
-  take no arguments."
+  take no arguments.
+
+  With `:all-types` in `schema-opts`, an access field must also resolve a
+  `:ddb/table`, return `edges { node }` when it is a connection, and read only
+  declared attributes through `:parent/*` and `:ddb/row-authz`."
   [type-name field-name field-def schema-opts]
   (let [where (str (name type-name) "." (name field-name))
         value-meta (cond-> {}
@@ -559,7 +670,9 @@
   Type keys: `:ddb/table`, `:ddb/pk-attr`, `:ddb/sk-attr`,
   `:ddb/table-key-attrs`, `:ddb/json-attr` (an `S` attribute holding a JSON
   object whose fields are marked `:ddb/json? true`), `:ddb/attrs`
-  (unexposed attributes), and `:ddb/row-authz`."
+  (unexposed attributes), and `:ddb/row-authz`. The record fields read by
+  `:ddb/row-authz` and by the `:auth` rules and `:requires` of the type's
+  fields must be declared in `:fields` or `:ddb/attrs`."
   [type-name type-def {:keys [policies]}]
   (let [where (name type-name)
         table (:ddb/table type-def)
@@ -580,8 +693,22 @@
         (throw (schema-error (str "Field " where "." (name fk) " lives inside the JSON attribute and cannot be "
                                   "omitted from ProjectionExpression, so :on-deny :mask is rejected")
                              {:grafir/error :mask-on-ddb-json-field :field fk}))))
+    (doseq [[fk fdef] (sort-by (comp str key) fields)]
+      (when-let [missing (seq (undeclared type-def (:requires fdef)))]
+        (throw (schema-error (str ":auth or :requires of " where "." (name fk) " reads " (pr-str (vec missing))
+                                  ", declared neither in :fields nor in :ddb/attrs of " where)
+                             {:grafir/error :undeclared-ddb-attr
+                              :type type-name
+                              :field fk
+                              :attrs (vec missing)}))))
     (when (some? row-authz)
       (validate-row-authz! row-authz policies where)
+      (when-let [missing (seq (undeclared type-def (auth/required-fields row-authz policies)))]
+        (throw (schema-error (str ":ddb/row-authz of " where " reads " (pr-str (vec missing))
+                                  ", declared neither in :fields nor in :ddb/attrs")
+                             {:grafir/error :undeclared-ddb-attr
+                              :type type-name
+                              :attrs (vec missing)})))
       (when-let [hit (seq (filter json-fields (auth/required-fields row-authz policies)))]
         (throw (schema-error (str ":ddb/row-authz of " where " reads JSON payload fields " (pr-str (vec hit)))
                              {:grafir/error :ddb-json-field-in-filter}))))
@@ -601,16 +728,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Planning helpers
 ;; ---------------------------------------------------------------------------
-
-(defn connection-node-type-def
-  "The node type of a Relay-style connection type (`edges { node }`), or nil."
-  [conn-type-def all-types]
-  (let [edges (get-in conn-type-def [:fields :edges])
-        edge-def (when edges (get all-types (schema/unwrap-type (:type edges))))
-        node (get-in edge-def [:fields :node])]
-    (when node
-      (get all-types (schema/unwrap-type (:type node))))))
-
 
 (defn- access-meta
   [field-def]
@@ -1006,6 +1123,17 @@
       :else (throw (public-input-error "limit must be a positive integer" {:grafir/error :invalid-limit})))))
 
 
+(defn page-cap
+  "The most `Query` pages read for one series of `request` that wants `want`
+  items: `max-pages` with a `FilterExpression`, otherwise at least the pages
+  that `want` items take, plus two."
+  ^long [request ^long want ^long max-pages]
+  (if (contains? request "FilterExpression")
+    max-pages
+    (let [limit (max 1 (long (or (get request "Limit") want)))]
+      (max max-pages (+ 2 (quot (+ want (dec limit)) limit))))))
+
+
 (defn- scan-forward
   [fmeta args]
   (let [dir (or (:sortDir args) (:sort-dir args))
@@ -1021,11 +1149,17 @@
 
 
 (defn- empty-step
-  [base reason]
-  (assoc base
-         :step/kind :ddb/empty
-         :ddb/empty? true
-         :ddb/empty-reason reason))
+  "A fail-closed step that sends nothing. A `:missing-key-operand` step lists
+  the names of its missing `:ctx/*` and `:arg/*` operands as
+  `:ddb/missing-operands`."
+  ([base reason]
+   (assoc base
+          :step/kind :ddb/empty
+          :ddb/empty? true
+          :ddb/empty-reason reason))
+  ([base reason missing]
+   (cond-> (empty-step base reason)
+     (= :missing-key-operand reason) (assoc :ddb/missing-operands (vec missing)))))
 
 
 (defn- validate-cursor-key!
@@ -1077,8 +1211,15 @@
 
   Step kinds: `:ddb/get-item`, `:ddb/query`, `:ddb/batch-get`,
   `:ddb/child-query`, and `:ddb/empty` (a fail-closed step that returns an
-  empty result without any request, for example when `:ctx/sub` is missing)."
-  [_opts step-ctx]
+  empty result without any request, for example when `:ctx/sub` is missing,
+  in which case `:ddb/missing-operands` is `[:ctx/sub]`).
+
+  `GetItem` and `Query` steps carry `:ddb/max-requests`, the most requests the
+  step sends before retries; for a child query it is the page cap of one
+  parent times `:ddb/max-parents`.
+
+  `opts` are the adapter options; `:cursor-key` verifies signed cursors."
+  [opts step-ctx]
   (let [{:keys [field-def target-type-def all-types selection ctx args policies kind parent-type field]} step-ctx
         where (str (name parent-type) "." (name field))
         fmeta (:adapter-meta field-def)
@@ -1118,8 +1259,9 @@
         rekey (fn [bound] (mapv #(if (and (map? %) (contains? % :parent)) {:parent parent-key} %) bound))
         pk-bound (rekey (bind-template (:ddb/pk fmeta) ctx args))
         sk-bound (mapv #(rekey (bind-template % ctx args)) (:templates sk))
-        static-missing? (or (missing-static-operand? pk-bound)
-                            (some missing-static-operand? sk-bound))
+        missing (into (missing-operands (:ddb/pk fmeta) ctx args)
+                      (missing-operands (sk-parts sk) ctx args))
+        static-missing? (boolean (seq missing))
         pk-value (when-not (parent-operand? pk-bound) (eval-bound pk-bound))
         sk-values (when-not (some parent-operand? sk-bound) (mapv eval-bound sk-bound))
         decision (kernel/validate-access
@@ -1153,12 +1295,12 @@
     (cond
       (= :reject-missing-sk decision)
       (if (or static-missing? sk)
-        (empty-step base :missing-key-operand)
+        (empty-step base :missing-key-operand missing)
         (throw (schema-error (str "GetItem on " where " needs a :ddb/sk for composite key " sk-attr)
                              {:grafir/error :invalid-ddb-access :decision decision})))
 
       (or static-missing? sk-missing? (not= :allow decision))
-      (empty-step base (if (= :reject-scan decision) :reject-scan :missing-key-operand))
+      (empty-step base (if (= :reject-scan decision) :reject-scan :missing-key-operand) missing)
 
       (= :deny residual)
       (empty-step base :row-authz-denied)
@@ -1209,7 +1351,7 @@
             cursor-arg (or (:cursor args) (:after args))
             pk-av (when pk-value (pk-av-of pk-value))
             start-key (when (and connection? (some? cursor-arg))
-                        (let [k (codec/decode-cursor cursor-arg)]
+                        (let [k (codec/decode-cursor cursor-arg (select-keys opts [:cursor-key]))]
                           (validate-cursor-key! k {:cursor-attrs cursor-attrs
                                                    :required-cursor-attrs required-cursor-attrs
                                                    :pk-attr pk-attr
@@ -1238,6 +1380,7 @@
             :get-item
             (assoc common
                    :step/kind :ddb/get-item
+                   :ddb/max-requests 1
                    :ddb/request (cond-> {"TableName" table
                                          "Key" (cond-> {pk-attr (pk-av-of pk-value)}
                                                  sk-attr (assoc sk-attr (sk-av-of (first sk-values))))
@@ -1262,28 +1405,35 @@
                                   capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode)))
 
             :query
-            (cond-> (assoc common
-                           :step/kind (if child? :ddb/child-query :ddb/query)
-                           :ddb/max-pages (:ddb/max-pages fmeta)
-                           :ddb/request (cond-> {"TableName" table
-                                                 "KeyConditionExpression" kce
-                                                 "ProjectionExpression" projection
-                                                 "ExpressionAttributeNames" names
-                                                 "ExpressionAttributeValues" values
-                                                 "Limit" page-size
-                                                 "ScanIndexForward" (scan-forward fmeta args)}
-                                          index (assoc "IndexName" index)
-                                          filter-expr (assoc "FilterExpression" filter-expr)
-                                          start-key (assoc "ExclusiveStartKey" start-key)
-                                          (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)
-                                          capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode)))
-              child? (assoc :ddb/key-template (cond-> {:pk-attr pk-attr
-                                                       :pk-type (:ddb/pk-type fmeta)
-                                                       :pk pk-bound}
-                                                sk (assoc :sk-attr sk-attr
-                                                          :sk-type (:ddb/sk-type fmeta)
-                                                          :sk sk-bound)))
-              connection? (assoc :ddb/connection {:has-previous? (some? start-key)}))))))))
+            (let [max-pages (long (:ddb/max-pages fmeta))
+                  max-parents (long (or (:ddb/max-parents fmeta) default-max-parents))
+                  request (cond-> {"TableName" table
+                                   "KeyConditionExpression" kce
+                                   "ProjectionExpression" projection
+                                   "ExpressionAttributeNames" names
+                                   "ExpressionAttributeValues" values
+                                   "Limit" page-size
+                                   "ScanIndexForward" (scan-forward fmeta args)}
+                            index (assoc "IndexName" index)
+                            filter-expr (assoc "FilterExpression" filter-expr)
+                            start-key (assoc "ExclusiveStartKey" start-key)
+                            (:ddb/consistent-read? fmeta) (assoc "ConsistentRead" true)
+                            capacity-mode (assoc "ReturnConsumedCapacity" capacity-mode))
+                  want (if connection? (inc (long limit)) (long limit))
+                  pages (page-cap request want max-pages)]
+              (cond-> (assoc common
+                             :step/kind (if child? :ddb/child-query :ddb/query)
+                             :ddb/max-pages max-pages
+                             :ddb/max-requests (if child? (* pages max-parents) pages)
+                             :ddb/request request)
+                child? (assoc :ddb/max-parents max-parents
+                              :ddb/key-template (cond-> {:pk-attr pk-attr
+                                                         :pk-type (:ddb/pk-type fmeta)
+                                                         :pk pk-bound}
+                                                  sk (assoc :sk-attr sk-attr
+                                                            :sk-type (:ddb/sk-type fmeta)
+                                                            :sk sk-bound)))
+                connection? (assoc :ddb/connection {:has-previous? (some? start-key)})))))))))
 
 
 ;; ---------------------------------------------------------------------------

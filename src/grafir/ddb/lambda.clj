@@ -292,7 +292,10 @@
   `opts` are `grafir.http/ring-handler` options plus:
   - `:api-version`        `:v2`, `:v1`, or `:auto` (default) to detect
   - `:deadline-margin-ms` time kept back from the invocation deadline for
-                          writing the response (default 250)
+                          writing the response, a non-negative integer
+                          (default 250)
+
+  Any other `:api-version` or `:deadline-margin-ms` throws immediately.
 
   `lambda-ctx` may carry `:deadline-ms` (epoch milliseconds, from
   `Lambda-Runtime-Deadline-Ms`); every request is then bounded by the
@@ -300,6 +303,15 @@
   `claims-ctx`."
   [opts]
   (let [api-version (or (:api-version opts) :auto)
+        _ (when-not (contains? #{:auto :v1 :v2} api-version)
+            (throw (ex-info ":api-version must be :v2, :v1, or :auto"
+                            {:grafir/error :invalid-lambda-handler-opts
+                             :api-version api-version})))
+        _ (when-let [m (:deadline-margin-ms opts)]
+            (when-not (and (int? m) (not (neg? (long m))))
+              (throw (ex-info ":deadline-margin-ms must be a non-negative integer"
+                              {:grafir/error :invalid-lambda-handler-opts
+                               :deadline-margin-ms m}))))
         margin (long (or (:deadline-margin-ms opts) 250))
         user-timeout (:timeout-ms opts)
         user-timeout-fn (:timeout-ms-fn opts)
@@ -465,6 +477,118 @@
      :body (str (.body resp))}))
 
 
+(defn- fatal-status!
+  "Throw when a Runtime API POST returned HTTP 5xx: the execution environment
+  is in a non-recoverable state and the runtime must exit."
+  [path ^long status]
+  (when (>= status 500)
+    (throw (ex-info (str "Lambda Runtime API POST " path " returned HTTP " status)
+                    {:grafir/error :lambda-runtime-api-error
+                     :path path
+                     :status status}))))
+
+
+(defn- post-error!
+  "Report `t` as the result of invocation `request-id`."
+  [client api request-id ^Throwable t error-type]
+  (let [path (str "/invocation/" request-id "/error")]
+    (fatal-status! path (post! client api path (error-body t)
+                               {"Lambda-Runtime-Function-Error-Type" error-type}))))
+
+
+(defn- post-response!
+  "Post the result of invocation `request-id`. A response that the Runtime API
+  rejects with a non-5xx status, such as 413 for a payload over 6 MB, leaves
+  the invocation open, so it is ended with an error instead."
+  [client api request-id ^String body]
+  (let [path (str "/invocation/" request-id "/response")
+        status (post! client api path body nil)]
+    (when-not (<= 200 status 299)
+      (fatal-status! path status)
+      (post-error! client api request-id
+                   (ex-info (str "Lambda Runtime API rejected the response with HTTP " status) {})
+                   (if (= 413 status) "Function.ResponseSizeTooLarge" "Runtime.ResponseRejected")))))
+
+
+(defn- init-handler
+  "The handler returned by `(init)`. A failure is logged, reported to
+  `/init/error`, and rethrown, with a failure to report it suppressed."
+  [client api init]
+  (try
+    (let [handler (init)]
+      (when-not (ifn? handler)
+        (throw (ex-info ":init must return a callable handler"
+                        {:grafir/error :invalid-lambda-runtime-opts})))
+      handler)
+    (catch InterruptedException _
+      (.interrupt (Thread/currentThread))
+      nil)
+    (catch Throwable t
+      (log-err! (str "Lambda runtime init failed: " (or (.getMessage t) (.getName (class t)))) t)
+      (try
+        (post! client api "/init/error" (error-body t)
+               {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
+        (catch Throwable report
+          (when-not (identical? report t)
+            (.addSuppressed t report))))
+      (throw t))))
+
+
+(def ^:private xray-trace-property
+  "com.amazonaws.xray.traceHeader")
+
+
+(defn- set-trace-property!
+  "Expose the trace header of the current invocation to X-Ray instrumentation,
+  clearing the previous one when this invocation has none."
+  [trace-id]
+  (if (str/blank? trace-id)
+    (System/clearProperty xray-trace-property)
+    (System/setProperty xray-trace-property trace-id)))
+
+
+(defn- interruptible
+  "Call `(f)`, returning true, or restore the interrupt flag and return false
+  when it is interrupted."
+  [f]
+  (try
+    (f)
+    true
+    (catch InterruptedException _
+      (.interrupt (Thread/currentThread))
+      false)))
+
+
+(defn- run-invocation!
+  "Handle one invocation and post its result. Returns false when interrupted."
+  [client api handler {:keys [request-id body] :as inv}]
+  (let [outcome (try
+                  {:ok (json/write-str (handler (json/read-str body) (dissoc inv :body)))}
+                  (catch InterruptedException _
+                    (.interrupt (Thread/currentThread))
+                    :interrupted)
+                  (catch Throwable t
+                    {:error t}))]
+    (cond
+      (= :interrupted outcome) false
+
+      (contains? outcome :ok)
+      (interruptible #(post-response! client api request-id (:ok outcome)))
+
+      :else
+      (let [^Throwable err (:error outcome)]
+        (log-err! (str "Lambda invocation " request-id " failed: "
+                       (or (.getMessage err) (.getName (class err))))
+                  err)
+        (if (fatal-throwable? err)
+          (do
+            (try
+              (post-error! client api request-id err "Unhandled")
+              (catch Throwable _ nil))
+            (throw err))
+          (interruptible #(post-error! client api request-id err "Unhandled")))))))
+
+
 (defn run-runtime-loop!
   "Run the `provided.al2023` Custom Runtime loop.
 
@@ -472,22 +596,31 @@
   - `:handler`         `(fn [event lambda-ctx] response)`, such as a
                        `ring-lambda-handler`
   - `:init`            alternatively, `(fn [] handler)` run once; its failure
-                       is reported to `/runtime/init/error` and ends the loop
+                       is reported to `/runtime/init/error` and rethrown, so
+                       the process exits non-zero
   - `:runtime-api`     host:port (default `AWS_LAMBDA_RUNTIME_API`)
   - `:max-invocations` stop after this many invocations (default: never)
   - `:http-client`     a `java.net.http.HttpClient`
+  - `:xray-trace-property?` set the system property
+                       `com.amazonaws.xray.traceHeader` to
+                       `Lambda-Runtime-Trace-Id` during each invocation
+                       (default false)
 
   Each invocation reads `/invocation/next`, decodes the JSON event, calls the
   handler with `{:request-id :deadline-ms :function-arn :trace-id}`, and
   posts the JSON result to `/invocation/<id>/response`, or the error to
   `/invocation/<id>/error`. Returns the number of invocations handled.
 
+  A response rejected with HTTP 4xx (413 for a payload over 6 MB) is reported
+  to `/invocation/<id>/error` and the loop goes on. HTTP 5xx from the Runtime
+  API is not recoverable and throws.
+
   Every Runtime API request is sent again, at most twice and after a short
   backoff, when it fails with a connection-level `IOException`, such as a
   pooled keep-alive connection that the Runtime API closed while the
   execution environment was frozen. HTTP status responses and timeouts are
   never retried."
-  [{:keys [handler init runtime-api max-invocations http-client]}]
+  [{:keys [handler init runtime-api max-invocations http-client xray-trace-property?]}]
   (when-not (or (ifn? handler) (ifn? init))
     (throw (ex-info "run-runtime-loop! requires a callable :handler or :init"
                     {:grafir/error :invalid-lambda-runtime-opts
@@ -497,28 +630,7 @@
                 (throw (ex-info "AWS_LAMBDA_RUNTIME_API is not set"
                                 {:grafir/error :missing-lambda-runtime-api})))
         client (or http-client (runtime-client))
-        handler (if (ifn? handler)
-                  handler
-                  (try
-                    (init)
-                    (catch InterruptedException _
-                      (.interrupt (Thread/currentThread))
-                      nil)
-                    (catch Throwable t
-                      (log-err! (str "Lambda runtime init failed: "
-                                     (or (.getMessage t) (.getName (class t))))
-                                t)
-                      (if (fatal-throwable? t)
-                        (do
-                          (try
-                            (post! client api "/init/error" (error-body t)
-                                   {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
-                            (catch Throwable _ nil))
-                          (throw t))
-                        (do
-                          (post! client api "/init/error" (error-body t)
-                                 {"Lambda-Runtime-Function-Error-Type" "Runtime.InitError"})
-                          nil)))))]
+        handler (if (ifn? handler) handler (init-handler client api init))]
     (if (nil? handler)
       0
       (loop [n 0]
@@ -529,48 +641,9 @@
                       (next-invocation client api)
                       (catch InterruptedException _
                         (.interrupt (Thread/currentThread))
-                        ::interrupted))]
-            (if (= ::interrupted inv)
-              n
-              (let [{:keys [request-id body]} inv
-                    lambda-ctx (dissoc inv :body)
-                    outcome (try
-                              {:ok (json/write-str (handler (json/read-str body) lambda-ctx))}
-                              (catch InterruptedException e
-                                (.interrupt (Thread/currentThread))
-                                {:interrupted e})
-                              (catch Throwable t
-                                {:error t}))]
-                (cond
-                  (contains? outcome :interrupted)
-                  n
-
-                  (contains? outcome :ok)
-                  (let [posted? (try
-                                  (post! client api (str "/invocation/" request-id "/response") (:ok outcome) nil)
-                                  true
-                                  (catch InterruptedException _
-                                    (.interrupt (Thread/currentThread))
-                                    false))]
-                    (if posted? (recur (inc n)) n))
-
-                  :else
-                  (let [^Throwable err (:error outcome)]
-                    (log-err! (str "Lambda invocation " request-id " failed: "
-                                   (or (.getMessage err) (.getName (class err))))
-                              err)
-                    (if (fatal-throwable? err)
-                      (do
-                        (try
-                          (post! client api (str "/invocation/" request-id "/error") (error-body err)
-                                 {"Lambda-Runtime-Function-Error-Type" "Unhandled"})
-                          (catch Throwable _ nil))
-                        (throw err))
-                      (let [posted? (try
-                                      (post! client api (str "/invocation/" request-id "/error") (error-body err)
-                                             {"Lambda-Runtime-Function-Error-Type" "Unhandled"})
-                                      true
-                                      (catch InterruptedException _
-                                        (.interrupt (Thread/currentThread))
-                                        false))]
-                        (if posted? (recur (inc n)) n)))))))))))))
+                        nil))]
+            (when (and inv xray-trace-property?)
+              (set-trace-property! (:trace-id inv)))
+            (if (and inv (run-invocation! client api handler inv))
+              (recur (inc n))
+              n)))))))

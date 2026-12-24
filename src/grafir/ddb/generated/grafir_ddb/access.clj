@@ -3,14 +3,14 @@
     (:refer-clojure :exclude
                     [chunk-keys access-decision-reject-missing-sk-elim access-decision-allow-elim
                      validate-access attr-kind-static-deny-elim key-part-lit-elim key-part-dyn-elim
-                     join-parts max-batch-get-keys ddb-op-batch-get-elim ddb-op-of-nat eval-template
-                     access-decision-reject-scan-elim ddb-op-ctor-elim attr-kind-allowed-elim
-                     access-decision-ctor-idx chunk-batch-keys ddb-op-ctor-idx
-                     access-decision-ctor-elim build-projection access-decision-of-nat
-                     ddb-op-get-item-elim ddb-op-scan-elim dedup-keys attr-kind-ctor-idx chunk-list
-                     key-part-is-missing attr-kind-ctor-elim ddb-op-query-elim attr-kind-of-nat
-                     key-part-ctor-idx key-part-text access-decision-reject-missing-pk-elim
-                     attr-kind-helper-elim key-part-ctor-elim
+                     join-parts max-batch-get-keys ddb-op-batch-get-elim is-blank-code ddb-op-of-nat
+                     eval-template access-decision-reject-scan-elim ddb-op-ctor-elim
+                     attr-kind-allowed-elim access-decision-ctor-idx chunk-batch-keys
+                     ddb-op-ctor-idx access-decision-ctor-elim build-projection
+                     access-decision-of-nat ddb-op-get-item-elim ddb-op-scan-elim dedup-keys
+                     attr-kind-ctor-idx chunk-list key-part-is-missing attr-kind-ctor-elim is-blank
+                     ddb-op-query-elim attr-kind-of-nat key-part-ctor-idx key-part-text
+                     access-decision-reject-missing-pk-elim attr-kind-helper-elim key-part-ctor-elim
                      access-decision-reject-empty-batch-elim])
     (:require [leanfran.runtime]))
 
@@ -19,8 +19,8 @@
                                   "lean_usize_add" "lean_usize_dec_eq" "lean_array_uget_borrowed"
                                   "lean_string_dec_eq" "lean_array_push" "lean_array_to_list"
                                   "lean_nat_add" "lean_nat_dec_eq" "lean_nat_sub" "lean_array_mk"
-                                  "lean_string_append" "lean_array_size" "lean_usize_dec_lt"
-                                  "lean_array_uset"])
+                                  "lean_string_append" "lean_string_data" "lean_uint32_to_nat"
+                                  "lean_array_size" "lean_usize_dec_lt" "lean_array_uset"])
 
 (declare lean--GrafirDdb-Access-chunkKeys
          lean--GrafirDdb-Access-dedupKeys
@@ -47,10 +47,13 @@
          lean--GrafirDdb-Access-KeyPart-text
          lean--GrafirDdb-Access-maxBatchGetKeys
          lean--GrafirDdb-Access-DdbOp-batchGet-elim
+         lean--GrafirDdb-Access-isBlankCode
          lean--GrafirDdb-Access-DdbOp-ofNat
          lean--GrafirDdb-Access-evalTemplate
          lean--_private-Init-Data-Array-Basic-0-Array-anyMUnsafe-any-_at_-GrafirDdb-Access-evalTemplate-spec_0
          lean--GrafirDdb-Access-KeyPart-isMissing
+         lean--GrafirDdb-Access-isBlank
+         lean--List-all-_at_-GrafirDdb-Access-isBlank-spec_0
          lean--GrafirDdb-Access-AccessDecision-rejectScan-elim
          lean--GrafirDdb-Access-DdbOp-ctorElim
          lean--GrafirDdb-Access-AttrKind-allowed-elim
@@ -325,13 +328,38 @@
 
 (clojure.core/defn- lean--GrafirDdb-Access-AccessDecision-rejectScan-elim [x_1 x_2 x_3 x_4] x_4)
 
+(clojure.core/defn- lean--List-all-_at_-GrafirDdb-Access-isBlank-spec_0
+                    [x_1]
+                    (loop [x_1 x_1]
+                      (case (leanfran.runtime/tag x_1)
+                        0 (let [x_2 1] x_2)
+                        1
+                          (let [x_3 (leanfran.runtime/proj x_1 0)
+                                x_4 (leanfran.runtime/proj x_1 1)
+                                x_5 x_3
+                                x_6 (leanfran.runtime/lean_uint32_to_nat x_5)
+                                x_7 (lean--GrafirDdb-Access-isBlankCode x_6)]
+                            (case (long x_7) 0 x_7 1 (recur x_4) (leanfran.runtime/unreachable)))
+                        (leanfran.runtime/unreachable))))
+
+(clojure.core/defn- lean--GrafirDdb-Access-isBlank
+                    [x_1]
+                    (let [x_2 (leanfran.runtime/lean_string_data x_1)]
+                      (lean--List-all-_at_-GrafirDdb-Access-isBlank-spec_0 x_2)))
+
 (clojure.core/defn- lean--GrafirDdb-Access-KeyPart-isMissing
                     [x_1]
                     (case (leanfran.runtime/tag x_1)
+                      0 (let [x_2 0] x_2)
                       1
-                        (let [x_2 (leanfran.runtime/proj x_1 0)]
-                          (case (leanfran.runtime/tag x_2) 0 (let [x_3 1] x_3) (let [x_4 0] x_4)))
-                      (let [x_5 0] x_5)))
+                        (let [x_3 (leanfran.runtime/proj x_1 0)]
+                          (case (leanfran.runtime/tag x_3)
+                            0 (let [x_4 1] x_4)
+                            1
+                              (let [x_5 (leanfran.runtime/proj x_3 0)]
+                                (lean--GrafirDdb-Access-isBlank x_5))
+                            (leanfran.runtime/unreachable)))
+                      (leanfran.runtime/unreachable)))
 
 (clojure.core/defn- lean--_private-Init-Data-Array-Basic-0-Array-anyMUnsafe-any-_at_-GrafirDdb-Access-evalTemplate-spec_0
                     [x_1 x_2 x_3]
@@ -397,6 +425,25 @@
                               1 (let [x_11 0] x_11)
                               (leanfran.runtime/unreachable)))
                         (leanfran.runtime/unreachable))))
+
+(clojure.core/defn- lean--GrafirDdb-Access-isBlankCode
+                    [x_1]
+                    (letfn [(block_2 [] (let [x_3 8232 x_4 (leanfran.runtime/lean_nat_dec_eq x_1 x_3)] (case (long x_4) 0 (let [x_5 8233 x_6 (leanfran.runtime/lean_nat_dec_eq x_1 x_5)] (case (long x_6) 0 (let [x_7 8287 x_8 (leanfran.runtime/lean_nat_dec_eq x_1 x_7)] (case (long x_8) 0 (let [x_9 12288] (leanfran.runtime/lean_nat_dec_eq x_1 x_9)) 1 x_8 (leanfran.runtime/unreachable))) 1 x_6 (leanfran.runtime/unreachable))) 1 x_4 (leanfran.runtime/unreachable))))]
+                      (letfn [(block_11 [] (let [x_12 8200 x_13 (leanfran.runtime/lean_nat_dec_le x_12 x_1)] (case (long x_13) 0 (block_2) 1 (let [x_14 8202 x_15 (leanfran.runtime/lean_nat_dec_le x_1 x_14)] (case (long x_15) 0 (block_2) 1 x_15 (leanfran.runtime/unreachable))) (leanfran.runtime/unreachable))))]
+                        (letfn [(block_16 [] (let [x_17 5760 x_18 (leanfran.runtime/lean_nat_dec_eq x_1 x_17)] (case (long x_18) 0 (let [x_19 8192 x_20 (leanfran.runtime/lean_nat_dec_le x_19 x_1)] (case (long x_20) 0 (block_11) 1 (let [x_21 8198 x_22 (leanfran.runtime/lean_nat_dec_le x_1 x_21)] (case (long x_22) 0 (block_11) 1 x_22 (leanfran.runtime/unreachable))) (leanfran.runtime/unreachable))) 1 x_18 (leanfran.runtime/unreachable))))]
+                          (letfn [(block_23 [] (let [x_24 28 x_25 (leanfran.runtime/lean_nat_dec_le x_24 x_1)] (case (long x_25) 0 (block_16) 1 (let [x_26 32 x_27 (leanfran.runtime/lean_nat_dec_le x_1 x_26)] (case (long x_27) 0 (block_16) 1 x_27 (leanfran.runtime/unreachable))) (leanfran.runtime/unreachable))))]
+                            (let [x_28 9
+                                  x_29 (leanfran.runtime/lean_nat_dec_le x_28 x_1)]
+                              (case (long x_29)
+                                0 (block_23)
+                                1
+                                  (let [x_30 13
+                                        x_31 (leanfran.runtime/lean_nat_dec_le x_1 x_30)]
+                                    (case (long x_31)
+                                      0 (block_23)
+                                      1 x_31
+                                      (leanfran.runtime/unreachable)))
+                                (leanfran.runtime/unreachable))))))))
 
 (clojure.core/defn- lean--GrafirDdb-Access-DdbOp-batchGet-elim [x_1 x_2 x_3 x_4] x_4)
 
@@ -842,6 +889,12 @@
                                                                                         (leanfran.runtime/from-clj :raw
                                                                                                                    a3))))
 
+(clojure.core/defn ^{:lean/name "GrafirDdb.Access.isBlankCode" :lean/params [:nat] :lean/result :bool :lean/module "GrafirDdb.Access"} is-blank-code
+                   [a0]
+                   (leanfran.runtime/to-clj :bool
+                                            (lean--GrafirDdb-Access-isBlankCode (leanfran.runtime/from-clj :nat
+                                                                                                           a0))))
+
 (clojure.core/defn ^{:lean/name "GrafirDdb.Access.DdbOp.ofNat" :lean/params [:nat] :lean/result [:ref "GrafirDdb.Access.DdbOp"] :lean/module "GrafirDdb.Access"} ddb-op-of-nat
                    [a0]
                    (leanfran.runtime/to-clj [:ref "GrafirDdb.Access.DdbOp"]
@@ -1005,6 +1058,12 @@
                                                                                       nil
                                                                                       (leanfran.runtime/from-clj :raw
                                                                                                                  a4))))
+
+(clojure.core/defn ^{:lean/name "GrafirDdb.Access.isBlank" :lean/params [:string] :lean/result :bool :lean/module "GrafirDdb.Access"} is-blank
+                   [a0]
+                   (leanfran.runtime/to-clj :bool
+                                            (lean--GrafirDdb-Access-isBlank (leanfran.runtime/from-clj :string
+                                                                                                       a0))))
 
 (clojure.core/defn ^{:lean/name "GrafirDdb.Access.DdbOp.query.elim" :lean/params [[:ref "GrafirDdb.Access.DdbOp"] :raw] :lean/result :raw :lean/module "GrafirDdb.Access"} ddb-op-query-elim
                    [a1 a3]
