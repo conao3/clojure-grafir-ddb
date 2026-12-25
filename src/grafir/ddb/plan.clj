@@ -450,7 +450,7 @@
           (throw (schema-error (str ":ddb/connection? field " where " must return a type with edges { node }")
                                {:grafir/error :invalid-connection-type
                                 :type target-name})))
-        (when-not (or (contains? field-def :ddb/table) (contains? node-def :ddb/table))
+        (when-not (or (some? (:ddb/table field-def)) (some? (:ddb/table node-def)))
           (throw (schema-error (str ":ddb field " where " has no :ddb/table (on the field or its type "
                                     (name node-name) ")")
                                {:grafir/error :missing-ddb-table

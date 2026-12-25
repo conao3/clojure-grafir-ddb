@@ -105,14 +105,15 @@
 
 (defn- run-query
   "Read `Query` pages until `want` rows are collected, the partition ends, or
-  the page cap (`plan/page-cap`) is spent. `accept` maps a raw item to a row,
+  the page cap (`plan/page-cap`) is spent. A nil `max-pages` means
+  `plan/default-max-pages`. `accept` maps a raw item to a row,
   or to nil to skip it, so items rejected by residual row authorization are
   made up for from later items and pages within the same cap. Returns
   `{:rows :full? :resume-key}`, where `:resume-key` is the `LastEvaluatedKey`
   to continue from when the cap was reached before `want` rows were found."
   [exec-ctx opts c request want max-pages deadline accept]
   (let [want (long want)
-        cap (plan/page-cap request want (long max-pages))]
+        cap (plan/page-cap request want (long (or max-pages plan/default-max-pages)))]
     (loop [page 0
            rows []
            start-key (get request "ExclusiveStartKey")]

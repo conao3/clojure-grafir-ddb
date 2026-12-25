@@ -322,6 +322,21 @@
                            (grafir/execute schema "{ notes(limit: 50) { id } }" {:ctx {:sub "u-1"}}))))]
       (t/is (= {:data {:notes []}} res))
       (t/is (= 5 (count reqs)))))
+  (t/testing "a step without :ddb/max-pages reads at most the default number of pages"
+    (doseq [[q empty-result] [["{ notes(limit: 50) { id } }" []]
+                              ["{ notesPage(first: 50) { edges { node { id } } } }" {:edges []}]]]
+      (let [step (-> (grafir/explain (fx/compile-schema) q {:ctx {:sub "u-1"}})
+                     :plan/steps
+                     first
+                     (dissoc :ddb/max-pages))
+            [res reqs] (with-server
+                         (fn [_ _]
+                           [200 {"Items" []
+                                 "LastEvaluatedKey" {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0001"}}}])
+                         (fn [c] (ddb-adapter/execute-step {:client c} nil {} step nil)))]
+        (t/is (= :ddb/query (:step/kind step)) q)
+        (t/is (= empty-result (if (map? res) (select-keys res [:edges]) res)) q)
+        (t/is (= 5 (count reqs)) q))))
   (t/testing "startCursor uses the first authorized edge rather than an unauthorized leading item"
     (let [raw-denied {"pk" {"S" "U#u-1"} "sk" {"S" "NOTE#0001"}
                       "gsi1pk" {"S" "ORG#shared"} "gsi1sk" {"S" "NOTE#0001"}

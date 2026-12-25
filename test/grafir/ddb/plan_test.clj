@@ -616,6 +616,18 @@
   (t/testing "a missing :ddb/table"
     (t/is (= {:grafir/error :missing-ddb-table :type :Note}
              (select-keys (compile-error #(update-in % [:types :Note] dissoc :ddb/table)) [:grafir/error :type])))
+    (t/is (= {:grafir/error :missing-ddb-table :type :Note}
+             (select-keys (compile-error #(assoc-in % [:types :Note :ddb/table] nil)) [:grafir/error :type]))
+          "a nil type table is a missing table")
+    (t/is (= {:grafir/error :missing-ddb-table :type :Note}
+             (select-keys (compile-error #(-> %
+                                              (update-in [:types :Note] dissoc :ddb/table)
+                                              (update-in [:types :Query :fields]
+                                                         update-vals (fn [f] (assoc f :ddb/table nil)))))
+                          [:grafir/error :type]))
+          "a nil field table is a missing table")
+    (t/is (nil? (compile-error #(assoc-in % [:types :Query :fields :me :ddb/table] nil)))
+          "a nil field table falls back to the type table")
     (t/is (nil? (compile-error (fn [s]
                                  (-> s
                                      (update-in [:types :User] dissoc :ddb/table)
