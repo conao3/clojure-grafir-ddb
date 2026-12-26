@@ -203,7 +203,7 @@
     :else (throw (ex-info "Attribute names must be keywords or strings" {:name k}))))
 
 
-(declare encode-value)
+(declare encode-item)
 
 
 (defn- encode-set
@@ -239,7 +239,7 @@
     (uuid? v) {"S" (str v)}
     (instance? java.util.Date v) {"S" (str (.toInstant ^java.util.Date v))}
     (instance? java.time.Instant v) {"S" (str v)}
-    (map? v) {"M" (into (sorted-map) (map (fn [[k x]] [(attr-name k) (encode-value x)])) v)}
+    (map? v) {"M" (encode-item v)}
     (set? v) (encode-set v)
     (sequential? v) {"L" (mapv encode-value v)}
     :else (throw (ex-info "Unsupported value for a DynamoDB AttributeValue" {:value v :type (type v)}))))
@@ -312,9 +312,16 @@
 
 (defn encode-item
   "Encode a map of attribute name (keyword or string) to Clojure value as a
-  DynamoDB item (attribute name string to `AttributeValue`)."
+  DynamoDB item (attribute name string to `AttributeValue`). Reject duplicate
+  attribute names after converting keywords to strings, including in nested maps."
   [m]
-  (into (sorted-map) (map (fn [[k v]] [(attr-name k) (encode-value v)])) m))
+  (reduce (fn [item [k v]]
+            (let [attr (attr-name k)]
+              (when (contains? item attr)
+                (throw (ex-info "Duplicate DynamoDB attribute name" {:name attr})))
+              (assoc item attr (encode-value v))))
+          (sorted-map)
+          m))
 
 
 (defn parse-json-object

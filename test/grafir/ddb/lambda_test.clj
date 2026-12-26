@@ -306,7 +306,8 @@
           (t/is (= 4 (lambda/run-runtime-loop!
                        {:handler (fn [event _]
                                    (swap! seen conj (get event "n"))
-                                   (when (= :close-idle mode) (Thread/sleep 250))
+                                   (when (= :close-idle mode)
+                                     (t/is (peer/idle-closed? rt "GET")))
                                    (if (= 2 (get event "n"))
                                      (throw (ex-info "handler failed" {}))
                                      {"ok" (get event "n")}))

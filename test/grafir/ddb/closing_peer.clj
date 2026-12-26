@@ -95,7 +95,7 @@
         (try
           (when (read-request in)
             (swap! dropped inc))
-          (catch SocketTimeoutException _ nil)))))
+          (catch SocketTimeoutException _ :idle-timeout)))))
 
 
 (defn- serve-connection!
@@ -106,18 +106,29 @@
       (when-let [req (read-request in)]
         (if (= :drop-all mode)
           (swap! dropped inc)
-          (do (swap! served conj req)
-              (write-response! out (respond req))
-              (after-response! socket in mode idle-ms dropped)))))
+          (let [closed (promise)]
+            (swap! served conj (assoc req :idle-closed closed))
+            (write-response! out (respond req))
+            (when (= :idle-timeout (after-response! socket in mode idle-ms dropped))
+              (.close socket)
+              (deliver closed true))))))
     (catch SocketException _ nil)
     (finally
       (.close socket))))
 
 
+(defn idle-closed?
+  "Wait for the most recent response socket to close due to idle timeout."
+  [peer method]
+  (let [req (peek @(:served peer))]
+    (and (= method (:method req))
+         (deref (:idle-closed req) 5000 false))))
+
+
 (defn start
   "Start a peer answering every request with `(respond request)`, which
   returns `[status headers body]`. Returns `{:server :port :served :dropped}`:
-  `:served` holds every answered request (`{:method :path :headers :body}`)
+  `:served` holds every answered request (`{:method :path :headers :body :idle-closed}`)
   and `:dropped` counts requests closed without an answer. Stop it with
   `stop`."
   [{:keys [mode idle-ms respond] :or {idle-ms 100}}]

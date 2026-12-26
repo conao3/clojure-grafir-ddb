@@ -556,8 +556,9 @@
                        :as opts}]
    (let [deadline (deadline-ns client opts)
          call-opts {:deadline-ns deadline :on-consumed-capacity on-consumed-capacity}
-         by-string (into {} (map (fn [k] [(key-string k) k])) keys)
-         chunks (kernel/chunk-batch-keys (mapv key-string keys))
+         key-strings (mapv key-string keys)
+         by-string (zipmap key-strings keys)
+         chunks (kernel/chunk-batch-keys key-strings)
          table-req (fn [ks]
                      (cond-> {"Keys" (vec ks)}
                        projection-expression (assoc "ProjectionExpression" projection-expression)

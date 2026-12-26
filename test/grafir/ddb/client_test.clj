@@ -26,7 +26,10 @@
     (java.nio.charset
       StandardCharsets)
     (java.util.concurrent
-      Executors)
+      CountDownLatch
+      Executors
+      LinkedBlockingQueue
+      TimeUnit)
     (java.util.zip
       CRC32)))
 
@@ -183,7 +186,7 @@
                            (fn [_ _] [200 {"Responses" {"t" [k]}}])
                            #(client/batch-get-item % "t" [k other-spelling]))]
     (t/is (= (client/key-string k) (client/key-string other-spelling)))
-    (t/is (= 1 (count (get-in requests [0 :body "RequestItems" "t" "Keys"]))))
+    (t/is (= [other-spelling] (get-in requests [0 :body "RequestItems" "t" "Keys"])))
     (t/is (= [k] items))))
 
 
@@ -220,7 +223,8 @@
                                    :timeout-ms 5000})]
         (try
           (t/is (= {"Item" {"pk" {"S" "a"}}} (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "a"}}})))
-          (when (= :close-idle mode) (Thread/sleep 250))
+          (when (= :close-idle mode)
+            (t/is (peer/idle-closed? p "POST")))
           (t/is (= {"Item" {"pk" {"S" "b"}}} (client/get-item c {"TableName" "t" "Key" {"pk" {"S" "b"}}})))
           (t/is (= 2 (count @(:served p))) "each call is answered once")
           (when (#{:drop-reused :reset-reused} mode)
@@ -539,13 +543,20 @@
       (t/testing (str "concurrency " concurrency)
         (let [active (atom 0)
               peak (atom 0)
+              overlap (CountDownLatch. 2)
               markers (atom #{})
               hook (fn [_ req]
                      (when (str/includes? (pr-str req) "NOTE#0")
                        (swap! markers conj *marker*)
                        (swap! peak max (swap! active inc))
-                       (Thread/sleep 40)
-                       (swap! active dec)))
+                       (try
+                         (when (> concurrency 1)
+                           (.countDown overlap)
+                           (when-not (.await overlap 5 TimeUnit/SECONDS)
+                             (throw (ex-info "Child queries did not overlap" {}))))
+                         (finally
+                           (.countDown overlap)
+                           (swap! active dec)))))
               [res reqs] (binding [*marker* :bound]
                            (with-adapter (notes-and-comments 12 comment-of)
                              {:child-query-concurrency concurrency :on-request hook}
@@ -600,7 +611,7 @@
 
 (t/deftest interrupts-survive-an-earlier-worker-failure
   (let [bounded-mapv @#'ddb-adapter/bounded-mapv
-        failed (promise)
+        interrupts (LinkedBlockingQueue.)
         started (promise)
         release (promise)
         result (promise)
@@ -610,21 +621,24 @@
             (if (zero? (long i))
               (do
                 (deref started 5000 nil)
-                (deliver failed true)
                 (throw (ex-info "first" {})))
               (do
                 (deliver started true)
                 (while (not (realized? release))
-                  (try (deref release 50 nil) (catch InterruptedException _ nil))))))
+                  (try
+                    (deref release 50 nil)
+                    (catch InterruptedException _
+                      (.add interrupts true)))))))
         t (Thread. (fn []
                      (let [msg (try (bounded-mapv 2 f [0 1]) (catch clojure.lang.ExceptionInfo e (ex-message e)))]
                        (deliver result [msg (.isInterrupted (Thread/currentThread))]))))]
     (.start t)
-    (deref failed 5000 nil)
-    (Thread/sleep 100)
-    (.interrupt t)
-    (Thread/sleep 100)
-    (deliver release true)
+    (try
+      (t/is (true? (.poll interrupts 5 TimeUnit/SECONDS)) "worker failure interrupted its peer")
+      (.interrupt t)
+      (t/is (true? (.poll interrupts 5 TimeUnit/SECONDS)) "caller interruption reached the peer")
+      (finally
+        (deliver release true)))
     (t/is (= ["first" true] (deref result 5000 :timeout)))))
 
 

@@ -90,6 +90,16 @@
                (codec/decode-item {"pk" {"S" "x"} "data" {"S" "[1,2]"}} {:json-attr :data}))))))
 
 
+(t/deftest attribute-name-collisions
+  (doseq [m [(array-map :id 1 "id" 2) (array-map "id" 2 :id 1)]]
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"Duplicate DynamoDB attribute name"
+            (codec/encode-item m)))
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"Duplicate DynamoDB attribute name"
+            (codec/encode-item {:nested m}))))
+  (t/is (= {"M" {"id" {"N" "1"} "ns/id" {"N" "2"}}}
+           (codec/encode-value {:id 1 :ns/id 2}))))
+
+
 (t/deftest scalar-alignment
   (t/is (= "42" (codec/align-scalar :ID 42)))
   (t/is (= "42" (codec/align-scalar :ID 42.0M)))
