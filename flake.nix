@@ -44,7 +44,12 @@
           # runs, tests, and builds the library but does not regenerate or lint `lean/`.
           leanTools = builtins.filter (p: p != null) [
             (inputs.leanfran.packages.${system}.leanfran or null)
-            (inputs.leankeel.packages.${system}.default or null)
+            (
+              if inputs.leankeel.packages.${system} ? default then
+                inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; }
+              else
+                null
+            )
           ];
           motoEnv = pkgs.python3.withPackages (ps: [
             ps.moto
