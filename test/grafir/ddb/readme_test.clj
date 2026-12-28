@@ -61,7 +61,7 @@
         expected-self (get-in deps-edn [:aliases :build :build/project :version])
         expected-clj (get-in deps-edn [:deps 'org.clojure/clojure :mvn/version])]
     (t/is (= expected-grafir
-             (second (re-find #"io\.github\.conao3/grafir\s+\{:mvn/version\s+\"([0-9.]+)\"\}" readme))))
+             (second (re-find #"depends on `grafir` ([0-9.]+)" readme))))
     (t/is (= expected-self
              (second (re-find #"io\.github\.conao3/grafir-ddb\s+\{:mvn/version\s+\"([0-9.]+)\"\}" readme))))
     (t/is (= expected-clj
