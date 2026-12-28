@@ -33,10 +33,15 @@ jobs:
           path: |
             ~/.m2/repository
             ~/.gitlibs
-            lean/.lake/build
-          key: grafir-ddb-deps-${{ runner.os }}-${{ hashFiles('flake.lock', 'deps.edn', 'lean/lakefile.toml', 'lean/lean-toolchain', 'lean/**/*.lean') }}
+          key: grafir-ddb-jvm-${{ runner.os }}-${{ hashFiles('deps.edn') }}
           restore-keys: |
-            grafir-ddb-deps-${{ runner.os }}-
+            grafir-ddb-jvm-${{ runner.os }}-
+      - uses: actions/cache@v6.1.0
+        with:
+          path: lean/.lake/build
+          key: grafir-ddb-lean-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.toml', 'lean/**/*.lean') }}
+          restore-keys: |
+            grafir-ddb-lean-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain') }}-
       - name: Run full check suite
         run: nix develop -c make check
       - name: Verify Clojars JAR and POM artifacts
@@ -79,9 +84,9 @@ jobs:
           path: |
             lean/.lake/build
             audit/.lake
-          key: grafir-ddb-audit-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/**', 'audit/lakefile.toml', 'audit/lake-manifest.json', 'audit/lean-toolchain', 'audit/**/*.lean') }}
+          key: grafir-ddb-audit-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain', 'audit/lean-toolchain') }}-${{ hashFiles('lean/**', 'audit/lakefile.toml', 'audit/lake-manifest.json', 'audit/**/*.lean') }}
           restore-keys: |
-            grafir-ddb-audit-${{ runner.os }}-
+            grafir-ddb-audit-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain', 'audit/lean-toolchain') }}-
       - name: Run Lean mutation audit
         if: steps.changes.outputs.run == 'true'
         run: nix develop -c make audit
