@@ -62,7 +62,7 @@ The safety guarantees of `grafir-ddb` combine mechanized Lean 4 proofs over the 
 
 ### Trusted Toolchain and Runtime
 
-- Lean 4 (`v4.35.0`) type checker and `leanfran` (`0.22.0`) Clojure backend (`make check-generated` enforces zero drift between `lean/` and `src/grafir/ddb/generated/`).
+- Lean 4 (`v4.37.1`) type checker and `leanfran` (`0.31.0`) Clojure backend (`make check-generated` enforces zero drift between `lean/` and `src/grafir/ddb/generated/`).
 - Clojure `1.12.8` on JDK 25 / GraalVM CE 25 (`*warn-on-reflection*` enabled in every namespace) and `grafir` `0.3.1` (`grafir.auth`, `grafir.http`, `grafir.schema.core`).
 
 ### Unverified Host Boundary and Verification Suites

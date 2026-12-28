@@ -4,15 +4,12 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(mktemp -d "$repo_root/.check-generated.XXXXXX")"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-sed -e "s|output-dir = \"src\"|output-dir = \"$tmp_dir/src\"|" \
-    -e "s|lake-dir = \"lean\"|lake-dir = \"$repo_root/lean\"|" \
-    leanfran.toml > "$tmp_dir/leanfran.toml"
-
-grep -Fq "output-dir = \"$tmp_dir/src\"" "$tmp_dir/leanfran.toml"
-grep -Fq "lake-dir = \"$repo_root/lean\"" "$tmp_dir/leanfran.toml"
+cp -a "$repo_root/lean" "$tmp_dir/lean"
+rm -rf "$tmp_dir/lean/.lake"
+cp "$repo_root/leanfran.toml" "$tmp_dir/leanfran.toml"
 
 leanfran generate --dir "$tmp_dir" >/dev/null
 
