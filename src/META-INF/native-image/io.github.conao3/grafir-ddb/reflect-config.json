@@ -1,0 +1,8 @@
+[
+  {
+    "name": "java.math.BigInteger",
+    "methods": [
+      { "name": "<init>", "parameterTypes": ["java.lang.String"] }
+    ]
+  }
+]
