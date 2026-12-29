@@ -2,7 +2,7 @@
  :deps {org.clojure/clojure {:mvn/version "1.12.8"}
         org.clojure/data.json {:mvn/version "2.5.2"}
         io.github.conao3/grafir {:mvn/version "0.3.1"}
-        io.github.conao3/leanfran {:mvn/version "0.31.0"}}
+        io.github.conao3/leanfran {:mvn/version "0.32.0"}}
  :aliases
  {:dev {:extra-paths ["dev"]
         :jvm-opts ["-Djdk.attach.allowAttachSelf"]}
