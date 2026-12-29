@@ -12,7 +12,7 @@ Add `grafir-ddb` to `deps.edn` (requires Clojure 1.12.8; depends on `grafir` 0.3
 
 ```clojure
 {:deps
- {io.github.conao3/grafir-ddb {:mvn/version "0.1.1"}}}
+ {io.github.conao3/grafir-ddb {:mvn/version "0.2.0"}}}
 ```
 
 ## Example
